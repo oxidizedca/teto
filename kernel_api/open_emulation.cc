@@ -16,13 +16,16 @@
 
 #include "berberis/kernel_api/open_emulation.h"
 
+#include <errno.h>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <mutex>
 // region digitalis
 #include <string>
@@ -273,14 +276,70 @@ const char* TryTranslateProcCpuinfoPath(const char* path, int flags) {
 
 // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
-// Serve a guest /proc/cpuinfo synthesized from the real online CPU count out of
-// a memfd, instead of opening the static kGuestCpuinfoPath file. This keeps the
-// guest-visible core count in sync with the actual emulator/host CPU config
-// rather than a hard-coded value. Mirrors OpenatProcSelfMapsForGuest's
-// synthesize-into-a-memfd approach.
+// Size guest thread pools from the current online CPU count. Keep the real
+// affinity mask and scheduler CPU IDs, including after fork and CPU hotplug.
+bool UseHostCpuCount() {
+  const char* value = getenv("BERBERIS_DISABLE_CPU_LIMIT");
+  return value && strcmp(value, "1") == 0;
+}
+
+int GuestCpuCount(bool use_host) {
+  const long online = sysconf(_SC_NPROCESSORS_ONLN);
+  if (online <= 1) {
+    return 1;
+  }
+  return static_cast<int>(use_host ? online : online / 2);
+}
+
+// Resolve relative openat paths against the opened object, not the current
+// directory. Only inspect the descriptor for a matching basename.
+bool IsCpuList(int fd, const char* path) {
+  constexpr char prefix[] = "/sys/devices/system/cpu/";
+  const char* slash = strrchr(path, '/');
+  const char* name = slash ? slash + 1 : path;
+  if (strcmp(name, "online") && strcmp(name, "present") && strcmp(name, "possible")) {
+    return false;
+  }
+  if (static_cast<size_t>(name - path) == sizeof(prefix) - 1 &&
+      !memcmp(path, prefix, sizeof(prefix) - 1)) {
+    return true;
+  }
+  char link[48], resolved[64];
+  snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+  const ssize_t len = readlink(link, resolved, sizeof(resolved));
+  return len == static_cast<ssize_t>(sizeof(prefix) - 1 + strlen(name)) &&
+         !memcmp(resolved, prefix, sizeof(prefix) - 1) &&
+         !memcmp(resolved + sizeof(prefix) - 1, name, strlen(name));
+}
+
+// Only substitute an ordinary read after the real open has succeeded.
+// Reopen the snapshot read-only with a fresh offset and the caller's flags.
+int GuestCpuListOrOriginal(int original, int flags) {
+  char list[32];
+  const int count = GuestCpuCount(false);
+  const int length = count == 1 ? snprintf(list, sizeof(list), "0\n")
+                                : snprintf(list, sizeof(list), "0-%d\n", count - 1);
+  const int tmp = memfd_create("[guest cpu list]", MFD_CLOEXEC);
+  if (tmp < 0) {
+    return original;
+  }
+  int result = original;
+  if (TEMP_FAILURE_RETRY(write(tmp, list, length)) == length) {
+    char link[48];
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", tmp);
+    const int copy = TEMP_FAILURE_RETRY(open(link, flags & ~O_NOFOLLOW));
+    if (copy >= 0) {
+      close(original);
+      result = copy;
+    }
+  }
+  close(tmp);
+  return result;
+}
+
 int OpenatProcCpuinfoForGuest(int dirfd, int flags, mode_t mode) {
-  long online = sysconf(_SC_NPROCESSORS_ONLN);
-  std::string content = FormatGuestCpuinfo(online > 0 ? static_cast<int>(online) : 1);
+  const int online = GuestCpuCount(UseHostCpuCount());
+  std::string content = FormatGuestCpuinfo(online);
   if (content.empty()) {
     // Unreachable in practice (FormatGuestCpuinfo always emits >=1 block); fall
     // back to the static file so behaviour degrades rather than breaks.
@@ -289,7 +348,7 @@ int OpenatProcCpuinfoForGuest(int dirfd, int flags, mode_t mode) {
   int mem_fd = CreateMemfdOrDie("[guest /proc/cpuinfo]");
   WriteFullyOrDie(mem_fd, content.c_str(), content.size());
   lseek(mem_fd, 0, 0);
-  TRACE("Openat for /proc/cpuinfo: synthesized %zu bytes for %ld online cpu(s)",
+  TRACE("Openat for /proc/cpuinfo: synthesized %zu bytes for %d online cpu(s)",
         content.size(), online);
   return mem_fd;
 }
@@ -404,16 +463,25 @@ int OpenatForGuest(int dirfd, const char* path, int guest_flags, mode_t mode) {
 #endif
 
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
-  // For the arm64 guest, synthesize /proc/cpuinfo from the real online CPU
-  // count instead of opening the static kGuestCpuinfoPath file. TryTranslate...
-  // returns exactly that sentinel pointer when it matched /proc/cpuinfo.
+  // Use the same count for /proc/cpuinfo and the guest's sysfs lists.
   if (real_path == kGuestCpuinfoPath) {
     return OpenatProcCpuinfoForGuest(dirfd, host_flags, mode);
   }
 #endif
   // endregion
 
-  return openat(dirfd, real_path != nullptr ? real_path : path, host_flags, mode);
+  int fd = openat(dirfd, real_path != nullptr ? real_path : path, host_flags, mode);
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  constexpr int allowed = O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW | O_LARGEFILE | O_NOCTTY;
+  if (fd >= 0 && !real_path && !(host_flags & ~allowed)) {
+    const int saved_errno = errno;
+    if (IsCpuList(fd, path) && !UseHostCpuCount()) {
+      fd = GuestCpuListOrOriginal(fd, host_flags);
+    }
+    errno = saved_errno;
+  }
+#endif
+  return fd;
 }
 
 int OpenForGuest(const char* path, int flags, mode_t mode) {

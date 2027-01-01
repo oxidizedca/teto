@@ -22,6 +22,8 @@
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/runtime/init_guest_arch.h"
 #include "berberis/runtime/translator.h"
+#include "berberis/runtime_primitives/hot_profile.h"
+#include "berberis/runtime_primitives/compiler_fork.h"
 #include "berberis/runtime_primitives/crash_reporter.h"
 #include "berberis/runtime_primitives/guest_function_wrapper_impl.h"
 #include "berberis/runtime_primitives/translation_cache.h"
@@ -55,6 +57,8 @@ void InitBerberis() {
 }
 
 void PreZygoteForkUnsafe() {
+  hot_profile::Stop();
+  ScopedCompilerPause pause_compiler;
   TranslationCache::GetInstance()->PreZygoteForkUnsafe();
 }
 

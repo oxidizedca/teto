@@ -34,6 +34,32 @@ class GuestThreadMap {
   GuestThread* RemoveThread(pid_t tid);
   GuestThread* FindThread(pid_t tid);
 
+  // Raw guest clone rebuilds this map immediately in the child.
+  void LockForClone() { mutex_.lock(); }
+  void UnlockAfterClone() { mutex_.unlock(); }
+
+  uint64_t OldestReader(uint64_t request, unsigned* requested) {
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (!lock) return 0;
+    uint64_t result = UINT64_MAX;
+    for (const auto& item : map_) {
+      const uint64_t epoch = JitEpoch(item.second).load();
+      if (!epoch) continue;
+      if (epoch < result) result = epoch;
+      // A long chain of direct jumps may never otherwise leave generated
+      // code. As in FlushGuestCodeCache, request a normal dispatch exit.
+      // Preserve disabled and pending states, never advance another reader.
+      // Even on success the original epoch still limits THIS scan.
+      if (epoch <= request && requested) {
+        uint8_t enabled = kPendingSignalsEnabled;
+        if (GetPendingSignalsStatusAtomic(*item.second->state())
+                .compare_exchange_strong(enabled, kPendingSignalsPresent,
+                                         std::memory_order_acq_rel)) ++*requested;
+      }
+    }
+    return result;
+  }
+
   // TODO(b/280551726): Replace template with function that accepts a function arg.
   template <typename F>
   void ForEachThread(const F& f) {

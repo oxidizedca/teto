@@ -210,11 +210,14 @@ class MachineInsnX86_64 : public MachineInsn {
  private:
   struct {
     MachineReg regs_[kMaxMachineRegOperands];
-    uint32_t disp_;
+    // Some consumers conservatively check both displacement slots,
+    // including instructions with only one memory operand. Arena blocks
+    // are recycled and must not supply arbitrary overlap information.
+    uint32_t disp_ = 0;
     Assembler::ScaleFactor scale_ = Assembler::kTimesOne;
     Assembler::ScaleFactor scale2_ = Assembler::kTimesOne;
     Assembler::Condition cond_;
-    uint32_t disp2_;
+    uint32_t disp2_ = 0;
     uint64_t imm_;
   } x86_64_insn_info_;
 };

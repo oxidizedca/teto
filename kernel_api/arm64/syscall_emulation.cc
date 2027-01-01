@@ -16,6 +16,7 @@
 
 #include <fcntl.h>  // AT_FDCWD, AT_SYMLINK_NOFOLLOW
 #include <linux/futex.h>
+#include <linux/prctl.h>
 #include <linux/sched.h>
 #include <linux/seccomp.h>
 #include <linux/unistd.h>
@@ -28,6 +29,8 @@
 
 #include <cerrno>
 #include <cstring>
+#include <mutex>
+#include <optional>
 
 #include "berberis/base/macros.h"
 #include "berberis/base/scoped_errno.h"
@@ -39,6 +42,8 @@
 #include "berberis/kernel_api/runtime_bridge.h"
 #include "berberis/kernel_api/syscall_emulation_common.h"
 
+#include "berberis/guest_os_primitives/anon_pool.h"
+#include "berberis/guest_os_primitives/guest_map_shadow.h"
 #include "berberis/guest_os_primitives/scoped_pending_signals.h"
 #include "berberis/runtime_primitives/runtime_library.h"
 
@@ -57,7 +62,13 @@ namespace {
 constexpr long kGuestNrFutex = 98;           // asm-generic __NR_futex
 constexpr long kGuestNrClockGettime = 113;   // asm-generic __NR_clock_gettime
 constexpr long kGuestNrUname = 160;          // asm-generic __NR_uname
+constexpr long kGuestNrPrctl = 167;         // asm-generic __NR_prctl
 constexpr long kGuestNrGettimeofday = 169;   // asm-generic __NR_gettimeofday
+constexpr long kGuestNrMunmap = 215;
+constexpr long kGuestNrMremap = 216;
+constexpr long kGuestNrMmap = 222;
+constexpr long kGuestNrMprotect = 226;
+constexpr long kGuestNrMadvise = 233;
 constexpr long kGuestNrSeccomp = 277;        // asm-generic __NR_seccomp
 
 int FstatatForGuest(int dirfd, const char* path, struct stat* buf, int flags) {
@@ -321,6 +332,28 @@ void RunGuestSyscall(ThreadState* state) {
     }
   }
 
+  // A guest signal handler can itself change mappings. Queue it until the
+  // mapping lock has been released and the syscall result saved in x0.
+  // The generated madvise case goes directly to the host. Keep invalidation
+  // and advice under one lock, even if there are no current candidates:
+  // otherwise a concurrent mmap could establish one between check and advice.
+  const bool advice = guest_nr == kGuestNrMadvise &&
+                      static_cast<int>(state->cpu.x[2]) != MADV_NORMAL;
+  std::optional<ScopedPendingSignalsEnabler> mapping_signals;
+  std::optional<std::lock_guard<std::mutex>> advice_lock;
+  if (advice || guest_nr == kGuestNrMmap || guest_nr == kGuestNrMunmap ||
+      guest_nr == kGuestNrMprotect || guest_nr == kGuestNrMremap ||
+      (guest_nr == kGuestNrPrctl && static_cast<int>(state->cpu.x[0]) == PR_SET_VMA &&
+       state->cpu.x[1] == PR_SET_VMA_ANON_NAME)) {
+    mapping_signals.emplace(state->thread);
+  }
+
+  anon_pool::reservations::Transition transition;
+  if (advice && anon_pool::reservations::Supported()) {
+    advice_lock.emplace(GuestMapShadow::MappingMutex());
+    transition = anon_pool::reservations::BeforeAdvice(
+        reinterpret_cast<void*>(state->cpu.x[0]), state->cpu.x[1], static_cast<int>(state->cpu.x[2]));
+  }
   long result = RunGuestSyscallImpl(guest_nr,
                                     state->cpu.x[0],
                                     state->cpu.x[1],
@@ -328,11 +361,15 @@ void RunGuestSyscall(ThreadState* state) {
                                     state->cpu.x[3],
                                     state->cpu.x[4],
                                     state->cpu.x[5]);
+  if (advice_lock && result == 0) {
+    transition.Commit(reinterpret_cast<void*>(state->cpu.x[0]), state->cpu.x[1]);
+  }
   if (result == -1) {
     state->cpu.x[0] = -errno;
   } else {
     state->cpu.x[0] = result;
   }
+  advice_lock.reset();
 
   if (kInstrumentSyscalls) {
     OnSyscallReturn(state, guest_nr);

@@ -24,7 +24,108 @@
 // Methods:
 //   AdvSimdTwoRegMisc
 
-  void AdvSimdTwoRegMisc(const Decoder::AdvSimdTwoRegMiscArgs& args) {
+  // Reuse the integer estimate tables. Their bits 30:23 hold the same
+  // fraction as FP32 bits 22:15. For square roots include exponent parity
+  // in the lookup so the remaining exponent adjustment is just E >> 1.
+  static const uint32_t* FpEstimateTable(bool rsqrt) {
+    static const auto table = [] {
+      std::array<uint32_t, 768> t{};
+      auto* rec = UnsignedEstimateTable(false);
+      auto* sq = UnsignedEstimateTable(true);
+      for (unsigned i = 0; i < 256; ++i) {
+        t[i] = (253u << 23) | ((rec[256 + i] >> 8) & 0x007f8000u);
+        t[256 + i] = (190u << 23) | ((sq[256 + i] >> 8) & 0x007f8000u);
+        t[512 + i] = (189u << 23) | ((sq[128 + (i >> 1)] >> 8) & 0x007f8000u);
+      }
+      return t;
+    }();
+    return table.data() + (rsqrt ? 256 : 0);
+  }
+
+  void Fp32Estimate(const Decoder::AdvSimdTwoRegMiscArgs& args, bool rsqrt) {
+    if (args.is_fp16 || args.size != 0b10 || !host_platform::kHasSSE4_1) {
+      success_ = false;
+      return;
+    }
+    // Admit signed zero only when the following FRECPS consumes this
+    // estimate and its original input. Never peek into another page.
+    bool allow_zero = false;
+    const GuestAddr pc = GetInsnAddr();
+    if (!rsqrt && host_platform::kHasFMA && args.rn != args.rd &&
+        pc < params_.end_pc && params_.end_pc - pc >= 8 && (pc & 4095) <= 4088) {
+      const uint32_t step = *InstructionAt(pc + 4);
+      const unsigned rn = (step >> 5) & 31;
+      const unsigned rm = (step >> 16) & 31;
+      allow_zero = (step & 0xffe0fc00u) == (args.q ? 0x4e20fc00u : 0x0e20fc00u) &&
+                   ((rn == args.rn && rm == args.rd) || (rn == args.rd && rm == args.rn));
+    }
+    auto out = AllocTempSimdReg();
+    auto table = AllocTempReg();
+    auto src = AllocTempReg();
+    auto idx = AllocTempReg();
+    auto value = AllocTempReg();
+    auto flags = allow_zero ? AllocTempReg() : no_register;
+    if (!success()) return;
+    auto* slow = as_.MakeLabel();
+    // A successful estimate also lets later instructions stay in Lite.
+    // Keep the old interpretation boundary for non-default rounding, DN
+    // and flush modes, since the following FP operations may depend on it.
+    as_.Cmpl({.base = Assembler::rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr)},
+             int32_t{0});
+    as_.Jcc(Assembler::Condition::kNotZero, *slow);
+    as_.Movq(table, reinterpret_cast<int64_t>(FpEstimateTable(rsqrt)));
+    as_.Pxor(out, out);
+    if (allow_zero) as_.Xorl(flags, flags);
+    for (int i = 0; i < (args.q ? 4 : 2); ++i) {
+      as_.Movl(src, {.base = Assembler::rbp, .disp = VRegOffset(args.rn) + 4 * i});
+      // Unsigned comparison after subtracting one excludes E=0. For
+      // FRSQRTE retain the sign bit in the check to reject negative inputs.
+      as_.Movl(value, src);
+      as_.Shrl(value, int8_t{23});
+      if (!rsqrt) as_.Andl(value, int32_t{255});
+      as_.Subl(value, int32_t{1});
+      as_.Cmpl(value, rsqrt ? 254 : 252);
+      auto* done = allow_zero ? as_.MakeLabel() : nullptr;
+      if (allow_zero) {
+        auto* normal = as_.MakeLabel();
+        as_.Jcc(Assembler::Condition::kBelow, *normal);
+        // Both signs of zero produce signed infinity and set FPSR.DZC.
+        // Defer that sticky flag until every lane has passed its guard.
+        as_.Testl(src, int32_t{0x7fffffff});
+        as_.Jcc(Assembler::Condition::kNotZero, *slow);
+        as_.Movl(value, src);
+        as_.Orl(value, int32_t{0x7f800000});
+        as_.Movl(flags, int32_t{2});
+        as_.Jmp(*done);
+        as_.Bind(normal);
+      } else {
+        as_.Jcc(Assembler::Condition::kAboveEqual, *slow);
+      }
+      as_.Movl(idx, src);
+      as_.Shrl(idx, int8_t{15});
+      as_.Andl(idx, rsqrt ? 511 : 255);
+      as_.Movl(value, {.base = table, .index = idx, .scale = Assembler::kTimesFour});
+      if (rsqrt) as_.Shrl(src, int8_t{1});
+      // Subtracting the input sign bit modulo 2^32 preserves it for FRECPE.
+      as_.Andl(src, rsqrt ? 0x3f800000 : -0x00800000);
+      as_.Subl(value, src);
+      if (allow_zero) as_.Bind(done);
+      as_.Pinsrd(out, value, static_cast<int8_t>(i));
+    }
+    // Commit once, after all active lanes are known safe, even for Rd == Rn.
+    recovery_exits_.push_back(
+        {slow, GetInsnAddr(), ModifiedMappedRegs(), fp_dirty_, /*interpret=*/true});
+    if (allow_zero) {
+      auto* no_flags = as_.MakeLabel();
+      as_.Testl(flags, flags);
+      as_.Jcc(Assembler::Condition::kZero, *no_flags);
+      as_.Orl({.base = Assembler::rbp, .disp = offsetof(ThreadState, cpu.emulated_fpsr)}, flags);
+      as_.Bind(no_flags);
+    }
+    StoreVReg(args.rd, out);
+  }
+
+  void AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwoRegMiscArgs& args) {
     // JIT for CMEQZ (cmeq Vd, Vn, #0) used by the
     // dynamic linker's calculate_gnu_hash_neon. Other opcodes fall
     // through to the interpreter.
@@ -511,116 +612,10 @@
         as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
         return;
       }
-      // FRECPE Vd.<T>, Vn.<T> — per-lane FP reciprocal estimate.
-      // FRSQRTE Vd.<T>, Vn.<T> — per-lane FP reciprocal-square-root estimate.
-      // Vector form: bit23=1 always; size=0b10 -> FP32, size=0b11 -> FP64.
-      // FP16 form (separate encoding column, args.is_fp16==true) bails to
-      // the interpreter; .1D (size=0b11, Q=0) is ARM-reserved.
-      //
-      // ARM ARM C7.2.118 / C7.2.131 require only ~8-bit mantissa precision;
-      // the exact 1/x via DIVP{s,d} (FRECPE) and 1/sqrt(x) via SQRTP{s,d} +
-      // DIVP{s,d} (FRSQRTE) is well within bound and matches the scalar
-      // FRECPE/FRSQRTE lowering for endpoint consistency.
-      //
-      // FRECPE endpoints fall out of SSE IEEE-754 divide natively:
-      //   ±0 -> ±inf, ±inf -> ±0, NaN -> NaN propagated.
-      // FRSQRTE special case: ARM specifies negative/zero/NaN input returns
-      // default qNaN, but SSE SQRT propagates NaN / writes signed inf for
-      // ±0.  Branchless blend:
-      //   sqrt   = SQRT(src)
-      //   recip  = 1.0 / sqrt
-      //   mask   = CMPLE(src, 0) | CMPUNORD(src, src)
-      //   result = (mask & qNaN) | (~mask & recip)
       case Decoder::AdvSimdTwoRegMiscOpcode::kFrecpeV:
-      case Decoder::AdvSimdTwoRegMiscOpcode::kFrsqrteV: {
-        if (args.is_fp16) { success_ = false; return; }
-        if ((args.size & 0b10) == 0) { Undefined(); return; }
-        const bool is_double = (args.size == 0b11);
-        if (is_double && !args.q) { Undefined(); return; }  // .1D reserved
-        const bool is_rsqrt =
-            (args.opcode == Decoder::AdvSimdTwoRegMiscOpcode::kFrsqrteV);
-
-        if (is_rsqrt) {
-          // FRSQRTE: needs the (src <= 0 || isNaN(src)) -> qNaN blend.
-          SimdRegister src = AllocTempSimdReg();
-          SimdRegister sqrt_xmm = AllocTempSimdReg();
-          SimdRegister recip = AllocTempSimdReg();
-          SimdRegister mask_xmm = AllocTempSimdReg();
-          SimdRegister mask_nan = AllocTempSimdReg();
-          Register tmp = AllocTempReg();
-          if (src == no_simd_register || sqrt_xmm == no_simd_register ||
-              recip == no_simd_register || mask_xmm == no_simd_register ||
-              mask_nan == no_simd_register || tmp == no_register) {
-            success_ = false; return;
-          }
-          as_.Movdqu(src, {.base = Assembler::rbp, .disp = vn_off});
-          // sqrt = SQRT(src)
-          if (is_double) as_.Sqrtpd(sqrt_xmm, src);
-          else           as_.Sqrtps(sqrt_xmm, src);
-          // recip = 1.0 / sqrt(src) via broadcasted 1.0 vector.
-          if (is_double) {
-            as_.Movq(tmp, int64_t{0x3FF0000000000000LL});  // 1.0 (FP64)
-            as_.Movq(recip, tmp);
-            as_.Pshufd(recip, recip, static_cast<int8_t>(0x44));
-            as_.Divpd(recip, sqrt_xmm);
-          } else {
-            as_.Movl(tmp, int32_t{0x3F800000});  // 1.0f (FP32)
-            as_.Movd(recip, tmp);
-            as_.Pshufd(recip, recip, static_cast<int8_t>(0x00));
-            as_.Divps(recip, sqrt_xmm);
-          }
-          // sqrt_xmm is dead — reuse it as the all-zero vector for CMPLE.
-          as_.Pxor(sqrt_xmm, sqrt_xmm);
-          as_.Movdqa(mask_xmm, src);
-          if (is_double) as_.Cmplepd(mask_xmm, sqrt_xmm);
-          else           as_.Cmpleps(mask_xmm, sqrt_xmm);
-          // mask_nan = CMPUNORD(src, src) — true lanes where src is NaN.
-          as_.Movdqa(mask_nan, src);
-          if (is_double) as_.Cmpunordpd(mask_nan, mask_nan);
-          else           as_.Cmpunordps(mask_nan, mask_nan);
-          as_.Por(mask_xmm, mask_nan);
-          // mask_nan is dead — reuse for the broadcast qNaN.
-          if (is_double) {
-            as_.Movq(tmp, int64_t{0x7FF8000000000000LL});  // default qNaN
-            as_.Movq(mask_nan, tmp);
-            as_.Pshufd(mask_nan, mask_nan, static_cast<int8_t>(0x44));
-          } else {
-            as_.Movl(tmp, int32_t{0x7FC00000});  // default qNaN (FP32)
-            as_.Movd(mask_nan, tmp);
-            as_.Pshufd(mask_nan, mask_nan, static_cast<int8_t>(0x00));
-          }
-          // result = (mask_xmm & qNaN) | (~mask_xmm & recip)
-          as_.Pand(mask_nan, mask_xmm);
-          as_.Pandn(mask_xmm, recip);
-          as_.Por(mask_nan, mask_xmm);
-          if (!args.q) MaskLow64(mask_nan);
-          as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, mask_nan);
-          return;
-        }
-        // FRECPE: recip = 1.0 / src per lane. SSE DIV matches ARM endpoints.
-        SimdRegister src = AllocTempSimdReg();
-        SimdRegister recip = AllocTempSimdReg();
-        Register tmp = AllocTempReg();
-        if (src == no_simd_register || recip == no_simd_register ||
-            tmp == no_register) {
-          success_ = false; return;
-        }
-        as_.Movdqu(src, {.base = Assembler::rbp, .disp = vn_off});
-        if (is_double) {
-          as_.Movq(tmp, int64_t{0x3FF0000000000000LL});
-          as_.Movq(recip, tmp);
-          as_.Pshufd(recip, recip, static_cast<int8_t>(0x44));
-          as_.Divpd(recip, src);
-        } else {
-          as_.Movl(tmp, int32_t{0x3F800000});
-          as_.Movd(recip, tmp);
-          as_.Pshufd(recip, recip, static_cast<int8_t>(0x00));
-          as_.Divps(recip, src);
-        }
-        if (!args.q) MaskLow64(recip);
-        as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, recip);
+      case Decoder::AdvSimdTwoRegMiscOpcode::kFrsqrteV:
+        Fp32Estimate(args, args.opcode == Decoder::AdvSimdTwoRegMiscOpcode::kFrsqrteV);
         return;
-      }
       // SQABS Vd.<T>, Vn.<T> — per-lane saturating signed absolute value.
       // SQNEG Vd.<T>, Vn.<T> — per-lane saturating signed negate.
       //   size=00 .8B/.16B  -> byte ops via PCMPGTB / PSUBB / PCMPEQB
@@ -982,6 +977,16 @@
       // defensively just in case.
       case Decoder::AdvSimdTwoRegMiscOpcode::kCnt: {
         if (args.size != 0b00) { success_ = false; return; }
+        if (host_platform::kVectorCapabilities.byte_popcount) {
+          NonRaisingSimdScope integer(this);
+          auto value = AllocTempSimdReg();
+          if (!success()) return;
+          LoadVReg(value, args.rn);
+          as_.Vpopcntb(value, value);
+          if (!args.q) MaskLow64(value);
+          StoreVReg(args.rd, value);
+          return;
+        }
         SimdRegister xn = AllocTempSimdReg();
         SimdRegister xt_hi = AllocTempSimdReg();
         SimdRegister xtable_lo = AllocTempSimdReg();
@@ -1254,6 +1259,10 @@
       // BSR-based scalar path is portable to any x86_64 host.
       case Decoder::AdvSimdTwoRegMiscOpcode::kClz: {
         if (args.size == 0b11) { success_ = false; return; }
+        if (args.size == 0b10 && host_platform::kVectorCapabilities.dword_clz) {
+          CountLeadingDwords(args, /*sign=*/false);
+          return;
+        }
         const uint8_t lane_bits = static_cast<uint8_t>(8u << args.size);
         const uint8_t bytes_per_lane = static_cast<uint8_t>(1u << args.size);
         const int lanes_per_vec = (args.q ? 16 : 8) / bytes_per_lane;
@@ -1308,6 +1317,10 @@
       // matches.
       case Decoder::AdvSimdTwoRegMiscOpcode::kCls: {
         if (args.size == 0b11) { success_ = false; return; }
+        if (args.size == 0b10 && host_platform::kVectorCapabilities.dword_clz) {
+          CountLeadingDwords(args, /*sign=*/true);
+          return;
+        }
         const uint8_t lane_bits = static_cast<uint8_t>(8u << args.size);
         const uint8_t bytes_per_lane = static_cast<uint8_t>(1u << args.size);
         const int lanes_per_vec = (args.q ? 16 : 8) / bytes_per_lane;
@@ -1531,8 +1544,8 @@
           // Build FP32 sign-bit broadcast mask.
           as_.Pcmpeqd(smask, smask);
           as_.Pslld(smask, int8_t{31});
-          // Build 0.5 (FP32) broadcast across all 4 dwords.
-          as_.Movl(gp_half, int32_t{0x3F000000});
+          // Build pred(0.5) (FP32) broadcast across all 4 dwords (0.5 would round 0.4999.. up).
+          as_.Movl(gp_half, int32_t{0x3EFFFFFF});
           as_.Movd(half, gp_half);
           as_.Pshufd(half, half, static_cast<int8_t>(0x00));
           if (!args.q) {
@@ -1615,20 +1628,20 @@
           as_.Pslld(copysign, int8_t{31});
         }
         as_.Pand(copysign, xn);
-        // Build per-lane 0.5 broadcast in half (FP32: 0x3F000000, FP64:
-        // 0x3FE0000000000000).  Move via a GP scratch -> Movd/Movq -> Pshufd.
+        // Build per-lane pred(0.5) broadcast in half (FP32: 0x3EFFFFFF, FP64:
+        // 0x3FDFFFFFFFFFFFFF).  Move via a GP scratch -> Movd/Movq -> Pshufd.
         Register gp_half = AllocTempReg();
         if (gp_half == no_register) { Undefined(); return; }
         if (is_double) {
-          as_.Movq(gp_half, int64_t{0x3FE0000000000000LL});
+          as_.Movq(gp_half, int64_t{0x3FDFFFFFFFFFFFFFLL});  // pred(0.5): 0.5 rounds 0.4999.. up
           as_.Movq(half, gp_half);
           // imm=0x44 = 01_00_01_00 -> broadcast low 64 bits across both
           // 64-bit lanes of the XMM.
           as_.Pshufd(half, half, static_cast<int8_t>(0x44));
         } else {
-          as_.Movl(gp_half, int32_t{0x3F000000});
+          as_.Movl(gp_half, int32_t{0x3EFFFFFF});  // pred(0.5)
           as_.Movd(half, gp_half);
-          // imm=0x00 broadcasts the low dword across all 4 dwords.
+          // imm=0x00 broadcast the low dword across all 4 dwords.
           as_.Pshufd(half, half, static_cast<int8_t>(0x00));
         }
         // copysign |= half  -> per-lane sign(xn) * 0.5.
@@ -2212,7 +2225,7 @@
           as_.Pcmpeqd(copysign, copysign);
           as_.Psllq(copysign, int8_t{63});                 // 0x8000.. per lane
           as_.Pand(copysign, xn);                          // sign bit of xn
-          as_.Movq(gp_half, int64_t{0x3FE0000000000000LL});  // 0.5 (FP64)
+          as_.Movq(gp_half, int64_t{0x3FDFFFFFFFFFFFFFLL});  // pred(0.5): 0.5 rounds 0.4999.. up
           as_.Movq(half, gp_half);
           as_.Pshufd(half, half, static_cast<int8_t>(0x44));
           as_.Por(copysign, half);                          // sign(xn) | 0.5
@@ -2323,7 +2336,7 @@
         as_.Pcmpeqd(copysign, copysign);
         as_.Pslld(copysign, int8_t{31});                  // 0x80000000 per lane
         as_.Pand(copysign, xn);                            // sign bit of xn
-        as_.Movl(gp_half, int32_t{0x3F000000});            // 0.5 (FP32)
+        as_.Movl(gp_half, int32_t{0x3EFFFFFF});            // pred(0.5): 0.5 rounds 0.4999.. up
         as_.Movd(half, gp_half);
         as_.Pshufd(half, half, static_cast<int8_t>(0x00));
         as_.Por(copysign, half);                           // sign(xn) | 0.5
@@ -2984,14 +2997,18 @@
       //
       // The pair step differs by NaN policy, matching the interpreter:
       //   FMAXV/FMINV     — NaN-propagating. MAXPS/MINPS on x86 return the
-      //                     SECOND operand whenever either input is NaN, so a
-      //                     single MAXPS would silently drop a NaN depending on
-      //                     operand order. Doing it both ways and POR-ing keeps
-      //                     a NaN exponent if either input was NaN, and makes
-      //                     +-0 order-independent.
+      //                     SECOND operand whenever either input is NaN or both
+      //                     are zeros, so a single MINPS would drop a NaN or
+      //                     pick the zero's sign depending on operand order.
+      //                     Doing it both ways and POR-ing keeps a NaN exponent
+      //                     if either input was NaN, and gives -0 on a +-0 tie.
       //   FMAXNMV/FMINNMV — NaN-suppressing. Substitute each NaN lane with the
       //                     other operand via a CMPUNORDPS self-compare mask
-      //                     before MAX/MIN, so a NaN only survives if both are.
+      //                     before the two-way MIN, so a NaN only survives if
+      //                     both are.
+      //   The max forms run as -min(-a, -b): the widened lanes are negated
+      //   once before the fold and the winner once after it, which gives
+      //   ARM's +0 for max on a +-0 tie (EmitArmFpMinMax's rule).
       //
       // The FP16 forms use the F16C round-trip (VCVTPH2PS to widen, VCVTPS2PH
       // imm=0 to narrow). This is exact for a reduction: max/min returns one of
@@ -3031,18 +3048,18 @@
         // .8H widens its two half-lane groups into separate registers, so it
         // needs one temp more than .4S / .4H do.
         SimdRegister xh = (args.is_fp16 && args.q) ? AllocTempSimdReg() : xn;
+        SimdRegister sign_mask = is_max ? AllocTempSimdReg() : xn;
         if (!success()) { return; }
-        // Fold b into a with packed FP32 min/max under the selected NaN rule.
+        if (is_max) {
+          as_.Pcmpeqd(sign_mask, sign_mask);
+          as_.Pslld(sign_mask, static_cast<int8_t>(31));
+        }
+        // Fold b into a with packed FP32 min under the selected NaN rule.
         auto emit_pair = [&](SimdRegister a, SimdRegister b) {
           if (!is_nm) {
             as_.Movdqa(xa, b);
-            if (is_max) {
-              as_.Maxps(xa, a);
-              as_.Maxps(a, b);
-            } else {
-              as_.Minps(xa, a);
-              as_.Minps(a, b);
-            }
+            as_.Minps(xa, a);
+            as_.Minps(a, b);
             as_.Por(a, xa);
           } else {
             as_.Movdqa(xa, a);
@@ -3057,22 +3074,23 @@
             as_.Pandn(xb, b);         // non-NaN lanes of b
             as_.Por(xa, a_sub);
             as_.Por(xb, b_sub);
-            if (is_max) {
-              as_.Maxps(xa, xb);
-            } else {
-              as_.Minps(xa, xb);
-            }
+            as_.Movdqa(a_sub, xb);
+            as_.Minps(a_sub, xa);     // min(b', a')
+            as_.Minps(xa, xb);        // min(a', b')
+            as_.Por(xa, a_sub);
             as_.Movdqa(a, xa);
           }
         };
         if (!args.is_fp16) {
           as_.Movdqu(xn, {.base = Assembler::rbp, .disp = vn_off});
+          if (is_max) as_.Pxor(xn, sign_mask);
         } else if (!args.q) {
           // .4H: the four half-lanes occupy the low 64 bits of Vn. VCVTPH2PS
           // reads exactly those and produces the four FP32 lanes the fold
           // below expects.
           as_.Movq(xn, {.base = Assembler::rbp, .disp = vn_off});
           as_.Vcvtph2ps(xn, xn);
+          if (is_max) as_.Pxor(xn, sign_mask);
         } else {
           // .8H: widen the low and high half-lane groups into two registers,
           // then fold the high group into the low one with the same pair step.
@@ -3084,6 +3102,10 @@
           as_.Vcvtph2ps(xn, xn);
           as_.Psrldq(xh, int8_t{8});
           as_.Vcvtph2ps(xh, xh);
+          if (is_max) {
+            as_.Pxor(xn, sign_mask);
+            as_.Pxor(xh, sign_mask);
+          }
           emit_pair(xn, xh);
         }
         // Step 1: fold lanes {2,3} into {0,1} (PSHUFD 0x4E swaps 64-bit halves).
@@ -3092,6 +3114,7 @@
         // Step 2: fold lane 1 into lane 0 (PSHUFD 0xB1 swaps adjacent dwords).
         as_.Pshufd(xt, xn, static_cast<int8_t>(0xB1));
         emit_pair(xn, xt);
+        if (is_max) as_.Pxor(xn, sign_mask);
         if (args.is_fp16) {
           // Narrow the winner back to FP16. VCVTPS2PH packs the four FP32
           // lanes into the low 64 bits, so the scalar result is at byte 0;

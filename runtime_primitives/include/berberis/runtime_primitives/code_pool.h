@@ -21,9 +21,11 @@
 #include <unistd.h>
 // endregion
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <type_traits>
+#include <utility>
 
 #include "berberis/assembler/machine_code.h"
 #include "berberis/base/arena_alloc.h"
@@ -33,12 +35,18 @@
 #include "berberis/base/tracing.h"
 #include "berberis/runtime_primitives/exec_region_anonymous.h"
 #include "berberis/runtime_primitives/host_code.h"
+#include "berberis/runtime_primitives/jit_pages.h"
 
 #if defined(__BIONIC__)
 #include "berberis/runtime_primitives/exec_region_elf_backed.h"
 #endif
 
 namespace berberis {
+enum class HotAppend { kOk, kBusy, kGone, kFull };
+using HotCommit = HotAppend (*)(void*, HostCodePiece);
+[[nodiscard, gnu::visibility("hidden")]] HotAppend TryAppendHistory(MachineCode* code, HotCommit commit, void* context);
+bool InHistoryPool(HostCodeAddr addr);
+uintptr_t LookupLiveRecovery(uintptr_t addr);
 
 // Code pool is an arena used to store fragments of generated code.
 // TODO(b/232598137): Consider freeing allocated regions.
@@ -46,7 +54,10 @@ template <typename ExecRegionFactory>
 class CodePool {
  public:
   CodePool()
-      : exec_(ExecRegionFactory::Create(ExecRegionFactory::kExecRegionSize)),
+      : CodePool(ExecRegionFactory::Create(ExecRegionFactory::kExecRegionSize)) {}
+
+  explicit CodePool(ExecRegion initial)
+      : exec_(std::move(initial)),
         current_address_{exec_.begin()},
         detached_size_{0},
         // region digitalis
@@ -59,9 +70,34 @@ class CodePool {
   CodePool(CodePool&&) = delete;
   CodePool& operator=(CodePool&&) = delete;
 
-  [[nodiscard]] HostCodeAddr Add(MachineCode* code) {
+  template <bool kCanGrow = true>
+  [[nodiscard]] HostCodeAddr Add(MachineCode* code, size_t* budget = nullptr) {
     std::lock_guard<std::mutex> lock(mutex_);
+    return AddLocked<kCanGrow>(code, budget);
+  }
 
+  // The controller never waits for an installer. The callback must use
+  // try-locks only. No other writer can consume the provisional suffix.
+  HotAppend TryAppend(MachineCode* code, size_t* budget, HotCommit commit, void* context) {
+    std::unique_lock lock(mutex_, std::try_to_lock);
+    if (!lock) return HotAppend::kBusy;
+    const auto* start = current_address_;
+    size_t remaining = *budget;
+    const auto addr = AddLocked<false>(code, &remaining);
+    if (!addr) return HotAppend::kFull;
+    auto result = commit(context, {addr, code->install_size()});
+    if (result == HotAppend::kOk) {
+      *budget = remaining;
+    } else {
+      recovery_map_.DiscardSuffix(addr);
+      current_address_ = start;
+    }
+    return result;
+  }
+
+ private:
+  template <bool kCanGrow>
+  HostCodeAddr AddLocked(MachineCode* code, size_t* budget) {
     // region digitalis
     // Fork safety. The executable region is a MAP_SHARED memfd, so it is shared
     // with every process forked from this one. The guest-clone path resets exec
@@ -79,6 +115,9 @@ class CodePool {
     // (inherited copy-on-write) still resolve.
     pid_t cur_pid = getpid();
     if (cur_pid != owner_pid_) {
+      // Inherited single-region pools stay readable for fault recovery.
+      // Never write parent shmem or allocate a second region in a child.
+      if constexpr (!kCanGrow) return kNullHostCodeAddr;
       ResetExecRegion();
       owner_pid_ = cur_pid;
     }
@@ -86,16 +125,26 @@ class CodePool {
 
     uint32_t size = code->install_size();
 
-    // Align region start on 64-byte cache line to facilite more stable instruction fetch
-    // performance on benchmarks. Region start is always a branch target, so this also ensures
-    // 16-bytes alignment for branch targets recommended by Intel.
-    // TODO(b/200327919): Try only doing this for heavy-optimized code to avoid extra gaps between
-    // lite-translated regions.
-    current_address_ = AlignUp(current_address_, 64);
-
-    // Note that pointer arithmetic on nullptr is undefined behavior.
+    // Allow two entry phases per 64-byte line on x86-64.
+#if defined(__x86_64__) && defined(BERBERIS_GUEST_LP64)
+    constexpr size_t kEntryAlignment = 32;
+#else
+    constexpr size_t kEntryAlignment = 64;
+#endif
     CHECK_NE(current_address_, nullptr);
-    if (exec_.end() < current_address_ + size) {
+    const size_t gap = -reinterpret_cast<uintptr_t>(current_address_) & (kEntryAlignment - 1);
+    const size_t available = exec_.end() - current_address_;
+    // The two quotas share a single cursor. Charge padding to its owner.
+    if constexpr (!kCanGrow) {
+      if (gap > *budget || size > *budget - gap) {
+        *budget = 0;
+        return kNullHostCodeAddr;
+      }
+      *budget -= gap + size;
+    }
+    // Check the remaining capacity before advancing either pointer.
+    if (gap > available || size > available - gap) {
+      if constexpr (!kCanGrow) return kNullHostCodeAddr;
       // region digitalis
       // A failed exec-region allocation must not kill the guest app: the
       // interpreter can always run the region. Return the null code address so
@@ -106,10 +155,25 @@ class CodePool {
         return kNullHostCodeAddr;
       }
       // endregion
+    } else {
+      current_address_ += gap;
     }
 
     const uint8_t* result = current_address_;
     current_address_ += size;
+#if defined(__x86_64__) && defined(BERBERIS_GUEST_LP64)
+    // Consecutive short blocks rounding to 128 bytes otherwise put
+    // every entry at the same offset mod 64. Alternate their phases by
+    // reserving one extra slot when it fits. This is outside the code,
+    // so neither the installed length nor any recovery offset changes.
+    constexpr size_t kShortStride = 4 * kEntryAlignment;
+    if (size > kShortStride - kEntryAlignment && size <= kShortStride &&
+        static_cast<size_t>(exec_.end() - current_address_) >= kEntryAlignment &&
+        (kCanGrow || *budget >= kEntryAlignment)) {
+      if constexpr (!kCanGrow) *budget -= kEntryAlignment;
+      current_address_ += kEntryAlignment;
+    }
+#endif
 
     code->Install(&exec_, result, &recovery_map_);
 
@@ -120,13 +184,18 @@ class CodePool {
     return AsHostCodeAddr(result);
   }
 
+ public:
   [[nodiscard]] uintptr_t FindRecoveryCode(uintptr_t fault_addr) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto it = recovery_map_.find(fault_addr);
-    if (it != recovery_map_.end()) {
-      return it->second;
-    }
-    return 0;
+    return recovery_map_.Lookup(fault_addr);
+  }
+
+  // Serialize even signal-time recovery readers with fork. Only the
+  // single-region pool uses these hooks, after the publisher drain.
+  void LockSingleRegionForFork() { mutex_.lock(); }
+  void UnlockSingleRegionAfterFork(bool child) {
+    if (child) exec_.Detach();
+    mutex_.unlock();
   }
 
   void ResetExecRegion(uint32_t size = ExecRegionFactory::kExecRegionSize) {
@@ -160,6 +229,13 @@ class CodePool {
     }
     detached_size_ += exec_.size();
     exec_.Detach();
+#if defined(__x86_64__) && defined(BERBERIS_GUEST_LP64)
+    if constexpr (std::is_same_v<ExecRegionFactory, ExecRegionAnonymousFactory>) {
+      if (exec_.begin() && owner_pid_ == getpid()) {
+        jit_pages::queue.Submit(exec_.begin(), exec_.size(), current_address_ - exec_.begin());
+      }
+    }
+#endif
     exec_ = std::move(fresh);
     current_address_ = exec_.begin();
     return true;
@@ -172,7 +248,7 @@ class CodePool {
   ExecRegion exec_;
   const uint8_t* current_address_;
   // TODO(b/232598137): have recovery map for each region instead!
-  RecoveryMap recovery_map_;
+  PoolRecoveryMap recovery_map_;
   mutable std::mutex mutex_;
   size_t detached_size_;
   // region digitalis
@@ -205,10 +281,20 @@ class DataPool {
 // Resets exec regions for all CodePools
 void ResetAllExecRegions();
 
+// Optional, single-region pool for promoted code. Signal lookup must not
+// construct a pool or allocate executable memory.
+void PrepareHotPoolFork();
+void FinishHotPoolFork(bool child);
+[[nodiscard]] HostCodeAddr TryInstallHot(MachineCode* code, bool predicted);
+inline constinit std::atomic<bool> speculative_closed{false};
+[[nodiscard]] uintptr_t LookupHotRecovery(uintptr_t fault_addr);
+inline constinit std::atomic<bool> hot_pool_closed{false};
+
 // Returns default code pool.
 [[nodiscard]] CodePool<ExecRegionAnonymousFactory>* GetDefaultCodePoolInstance();
 // Use cold code pool to avoid interleaving cold code with hot code, as it induces more cache and
 // TLB misses (see go/ndkt-two-gear-overhead).
+// May be null if there was no room for an optional first mapping.
 [[nodiscard]] CodePool<ExecRegionAnonymousFactory>* GetColdCodePoolInstance();
 
 #if defined(__BIONIC__)

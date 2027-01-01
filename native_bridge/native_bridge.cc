@@ -403,6 +403,19 @@ bool NdktNativeBridge::LinkNamespaces(native_bridge_namespace_t* from,
   if (shared_libs_sonames != nullptr) {
     guest_shared_libs = shared_libs_sonames;
     guest_shared_libs += ":linux-vdso.so.1";
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+    // Droidloom ships a separate ARM64 ART helper. Expose just its soname
+    // through the existing guest system link. Keep private dependencies in
+    // the system namespace and the host namespace's original allowlist.
+    const std::string public_libs = ":" + guest_shared_libs + ":";
+    if (public_libs.find(":libc.so:") != std::string::npos &&
+        public_libs.find(":libdl.so:") != std::string::npos &&
+        public_libs.find(":libnativebridge.so:") == std::string::npos &&
+        to->guest_namespace != nullptr &&
+        to->guest_namespace == guest_loader_->GetExportedNamespace("default")) {
+      guest_shared_libs += ":libnativebridge.so";
+    }
+#endif
   } else {
     guest_shared_libs = "linux-vdso.so.1";
   }

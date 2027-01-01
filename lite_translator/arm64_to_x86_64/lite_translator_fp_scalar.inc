@@ -487,7 +487,7 @@
   // rounding); binary64's 53-bit mantissa holds (binary16 * binary16) +
   // binary16 exactly, so an FP32-only round-trip would double-round on
   // some inputs.
-  void FpDataProc3(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra,
+  void FpDataProc3Lowering(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra,
                    uint8_t ftype, bool o1, bool o0) {
     if (ftype != 0b00 && ftype != 0b01 && ftype != 0b11) {
       success_ = false;
@@ -509,17 +509,17 @@
     const int32_t src_a_off = VRegOffset(ra);
     const int32_t dst_off = VRegOffset(rd);
 
+    SimdRegister xmm_a = AllocTempSimdReg();
+    if (!success()) { return; }
     SimdRegister xmm_n = AllocTempSimdReg();
     if (!success()) { return; }
     SimdRegister xmm_m = AllocTempSimdReg();
     if (!success()) { return; }
-    SimdRegister xmm_a = AllocTempSimdReg();
-    if (!success()) { return; }
 
     if (is_double) {
+      LoadFpFirst(xmm_a, ra, FpShape::kDouble);
       as_.Movsd(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
       as_.Movsd(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
-      as_.Movsd(xmm_a, {.base = Assembler::rbp, .disp = src_a_off});
     } else if (is_half) {
       // FP16 -> FP32 -> FP64 lift.  Pxor + Pinsrw isolates the 16-bit
       // input in lane 0 with FP16 +0.0 in lanes 1..3; Vcvtph2ps then
@@ -541,9 +541,9 @@
       as_.Vcvtph2ps(xmm_a, xmm_a);
       as_.Vcvtps2pd(xmm_a, xmm_a);
     } else {
+      LoadFpFirst(xmm_a, ra, FpShape::kSingle);
       as_.Movss(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
       as_.Movss(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
-      as_.Movss(xmm_a, {.base = Assembler::rbp, .disp = src_a_off});
     }
 
     // FP16 dispatches through the SD form because the value is already
@@ -577,20 +577,14 @@
       return;
     }
 
-    // ARM zero-extends Vd above the result lane.  Zero the full 128 bits
-    // (reusing xmm_n as a scratch — n is no longer needed), then write the
-    // scalar lane on top.
-    as_.Pxor(xmm_n, xmm_n);
-    as_.Movdqu({.base = Assembler::rbp, .disp = dst_off}, xmm_n);
-    if (is_double) {
-      as_.Movsd({.base = Assembler::rbp, .disp = dst_off}, xmm_a);
-    } else {
-      as_.Movss({.base = Assembler::rbp, .disp = dst_off}, xmm_a);
-    }
+    // MOVSS/MOVSD from memory zero the rest of Ra. Scalar FMA3
+    // preserves those bits in the accumulator, including when Rd == Ra.
+    StoreFpResult(rd, xmm_a, is_double ? FpShape::kDouble : FpShape::kSingle);
   }
 
   // FMOV (scalar, immediate): JIT - load a FP constant into SIMD register
   void FpMovImmediate(uint8_t rd, uint8_t imm8, uint8_t ftype) {
+    NonRaisingSimdScope non_raising(this);
     int32_t vreg_offset = VRegOffset(rd);
     SimdRegister xmm = AllocTempSimdReg();
     if (xmm == no_simd_register) {
@@ -636,6 +630,9 @@
     // JIT support for FMOV GP↔FP conversions
     uint8_t rmode = args.rmode;
     uint8_t opcode = args.op;
+    // The FMOV forms only move bits; conversions can raise.
+    NonRaisingSimdScope non_raising(
+        this, (rmode == 0b00 || rmode == 0b01) && (opcode == 0b110 || opcode == 0b111));
 
     // FMOV GP → FP: opcode=0b111, rmode=0b00
     if (rmode == 0b00 && opcode == 0b111) {
@@ -1239,20 +1236,21 @@
       }
 
       // |x| < threshold: build copysign(0.5, x) in half_xmm, add to xmm.
-      // FP32 bits of copysign(0.5, x) = (bits(x) & 0x80000000) | 0x3F000000.
-      // FP64 high 32 bits = (high32(bits(x)) & 0x80000000) | 0x3FE00000;
-      // low 32 bits are 0.  Mirrors the FRINTA pattern at line ~5400.
+      // Adds copysign(pred(0.5), x): adding 0.5 itself would round 0.4999... up to 1.
+      // FP32 bits = (bits(x) & 0x80000000) | 0x3EFFFFFF.
+      // FP64 high 32 bits = (high32(bits(x)) & 0x80000000) | 0x3FDFFFFF;
+      // low 32 bits are all ones.  Mirrors the FRINTA pattern at line ~5400.
       if (args.ftype == 0b00) {
         as_.Movd(tmp, xmm);
         as_.Andl(tmp, static_cast<int32_t>(0x80000000));
-        as_.Orl(tmp, int32_t{0x3F000000});
+        as_.Orl(tmp, int32_t{0x3EFFFFFF});  // pred(0.5): 0.5 would round 0.49999997 up
         as_.Movd(half_xmm, tmp);
         as_.Addss(xmm, half_xmm);
       } else {
         as_.Movl(tmp, {.base = Assembler::rbp, .disp = src_off + 4});
         as_.Andl(tmp, static_cast<int32_t>(0x80000000));
-        as_.Orl(tmp, int32_t{0x3FE00000});
-        as_.Pxor(half_xmm, half_xmm);
+        as_.Orl(tmp, int32_t{0x3FDFFFFF});  // high32(pred(0.5d))
+        as_.Pcmpeqd(half_xmm, half_xmm);    // low32(pred(0.5d)) = ~0
         as_.Pinsrd(half_xmm, tmp, int8_t{1});
         as_.Addsd(xmm, half_xmm);
       }

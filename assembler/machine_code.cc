@@ -69,6 +69,19 @@ void MachineCode::AsString(std::string* result, InstructionSize insn_size) const
 }
 
 void MachineCode::PerformRelocations(const uint8_t* code, RecoveryMap* recovery_map) {
+  ApplyRelocations(code, recovery_map);
+}
+
+void MachineCode::PerformRelocations(const uint8_t* code, PoolRecoveryMap* recovery_map) {
+  ApplyRelocations(code, recovery_map);
+}
+
+void MachineCode::PerformRelocations(const uint8_t* code, BodyRecoveryMap* recovery_map) {
+  ApplyRelocations(code, recovery_map);
+}
+
+template <typename Map>
+void MachineCode::ApplyRelocations(const uint8_t* code, Map* recovery_map) {
   for (const auto& rel : relocations_) {
     switch (rel.type) {
       case RelocationType::RelocAbsToDisp32: {

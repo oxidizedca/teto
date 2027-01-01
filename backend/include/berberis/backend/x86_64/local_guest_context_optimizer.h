@@ -29,6 +29,18 @@ struct OptimizeLocalParams {
 void RemoveLocalGuestContextAccesses(x86_64::MachineIR* machine_ir,
                                      const OptimizeLocalParams& params = OptimizeLocalParams());
 
+// region digitalis
+// Forwards guest-context reads along chains of basic blocks that a faulting
+// guest memory access split (the access's block ends in a PseudoBranch to a
+// continuation with no other predecessor, and its other successor is the
+// recovery block). A full GPR write overwritten on the normal path may
+// move into the private recovery exits of one or two loads. Runs before
+// RenameVRegs, which connects the values across the splits.
+void ForwardGuestContextGetsAcrossRecoverySplits(
+    x86_64::MachineIR* machine_ir,
+    const OptimizeLocalParams& params = OptimizeLocalParams());
+// endregion digitalis
+
 }  // namespace berberis::x86_64
 
 #endif  // BERBERIS_BACKEND_X86_64_LOCAL_GUEST_CONTEXT_OPTIMIZER_H_

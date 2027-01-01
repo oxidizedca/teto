@@ -140,6 +140,13 @@
         }
         return res;
       case 0b000100: {  // CLZ (count leading zeros) — maps to x86 LZCNT or BSR
+        // LZCNT also handles zero, including the W form's zero extension.
+        // Without this feature the same bytes decode as BSR.
+        if (host_platform::kHasLZCNT) {
+          if (is_64bit) as_.Lzcntq(res, src);
+          else as_.Lzcntl(res, src);
+          return res;
+        }
         // Use BSR (bit scan reverse) to find highest set bit.
         // CLZ = (regsize - 1) - BSR, or regsize if input is 0.
         Assembler::Label* nonzero = as_.MakeLabel();
@@ -252,6 +259,16 @@
       return res;
     }
 
+    if (src_n == src_m) {
+      if (is_64bit) {
+        as_.Movq(res, src_m);
+        as_.Rorq(res, static_cast<int8_t>(lsb));
+      } else {
+        as_.Movl(res, src_m);
+        as_.Rorl(res, static_cast<int8_t>(lsb));
+      }
+      return res;
+    }
     // Use SHRD: shifts (res:src_n) right by lsb bits into res.
     // SHRD dest, src, imm8: dest = (src:dest) >> imm8
     // ARM64 EXTR: Rd = (Xn:Xm) >> lsb = SHRD(Xm, Xn, lsb)
@@ -335,8 +352,11 @@
 
   // Atomics JIT
   void LoadStoreExclusive(const Decoder::LoadStoreExclusiveArgs& args, Register base) {
-    // apply TBI mask before using base as memory operand.
-    base = ApplyTbi(base);
+    // LDAR and STLR go through Load and Store, which already strip the tag.
+    // Keep masking here for raw memory operands and exclusive reservation keys.
+    if (args.op != Decoder::AtomicOp::kLdar && args.op != Decoder::AtomicOp::kStlr) {
+      base = ApplyTbi(base);
+    }
     auto lss = static_cast<Decoder::LoadStoreSize>(args.size);
     Assembler::Operand mem{.base = base, .disp = 0};
 
@@ -393,11 +413,7 @@
           case 3: as_.LockCmpXchgq(mem, desired); break;
         }
 
-        AssemblerBase::Label* cont = as_.MakeLabel();
-        as_.Jmp(*cont);
-        as_.Bind(recovery_label);
-        ExitGeneratedCode(GetInsnAddr());
-        as_.Bind(cont);
+        AddRecoveryExit(recovery_label);
 
         // Write old value back to Rs (from RAX).
         if (args.rs < 31) {
@@ -446,11 +462,7 @@
           case 3: as_.Xchgq(new_val, mem); break;
         }
 
-        AssemblerBase::Label* cont = as_.MakeLabel();
-        as_.Jmp(*cont);
-        as_.Bind(recovery_label);
-        ExitGeneratedCode(GetInsnAddr());
-        as_.Bind(cont);
+        AddRecoveryExit(recovery_label);
 
         // byte/halfword Xchg leaves upper bits of new_val
         // as the original guest Xs (copied via Movq above), not zero. ARM SWP
@@ -485,11 +497,7 @@
           case 3: as_.LockXaddq(mem, addend); break;
         }
 
-        AssemblerBase::Label* cont = as_.MakeLabel();
-        as_.Jmp(*cont);
-        as_.Bind(recovery_label);
-        ExitGeneratedCode(GetInsnAddr());
-        as_.Bind(cont);
+        AddRecoveryExit(recovery_label);
 
         // byte/halfword LockXadd only updates low bits of
         // addend; upper bits stay as guest Xs. ARM LDADD Wt zero-extends the
@@ -594,18 +602,22 @@
           as_.Notq(clr_mask);
         }
 
-        // Initial fetch of [mem] into RAX (Load() emits fault recovery).
-        Register init = Load(lss, /*is_signed=*/false, /*is_64bit_target=*/true,
-                             base, 0);
-        if (!success()) return;
-        as_.Movq(Assembler::rax, init);
-
         Register tmp_new = AllocTempReg();
         if (!success()) return;
-
         AssemblerBase::Label* loop_top = as_.MakeLabel();
         AssemblerBase::Label* recovery_label = as_.MakeLabel();
-        AssemblerBase::Label* cont = as_.MakeLabel();
+
+        // The address in mem has already passed ApplyTbi. Load the initial
+        // value directly into CMPXCHG's accumulator, zero-extending B/H/W.
+        // Both the read and the locked write can fault. Neither has changed
+        // any guest state, so they can use the same out-of-line exit.
+        as_.SetRecoveryPoint(recovery_label);
+        switch (args.size) {
+          case 0: as_.Movzxbl(Assembler::rax, mem); break;
+          case 1: as_.Movzxwl(Assembler::rax, mem); break;
+          case 2: as_.Movl(Assembler::rax, mem); break;
+          case 3: as_.Movq(Assembler::rax, mem); break;
+        }
         as_.Bind(loop_top);
         as_.Movq(tmp_new, Assembler::rax);
         switch (args.op) {
@@ -629,29 +641,17 @@
           case 2: as_.LockCmpXchgl(mem, tmp_new); break;
           case 3: as_.LockCmpXchgq(mem, tmp_new); break;
         }
-        as_.Jmp(*cont);
-        as_.Bind(recovery_label);
-        ExitGeneratedCode(GetInsnAddr());
-        as_.Bind(cont);
-        // ZF=0 means CMPXCHG failed; retry with the updated RAX.
-        as_.Jcc(Condition::kNotEqual, *loop_top);
+        // A losing CMPXCHG has refreshed RAX. Back off only on contention.
+        auto* stored = as_.MakeLabel();
+        as_.Jcc(Condition::kEqual, *stored);
+        as_.Pause();
+        as_.Jmp(*loop_top);
+        as_.Bind(stored);
+        AddRecoveryExit(recovery_label);
 
-        // Old value is in RAX. For byte/halfword sizes the failure path of
-        // CMPXCHG only refreshes AL/AX; upper bits are whatever the initial
-        // Movzxbl/Movzxwl in Load() set them to (zero), so they're already
-        // clean. Still mask explicitly to match the existing kLdadd/kSwp
-        // pattern for byte/halfword zero-extension to 64 bits.
-        if (args.rt < 31) {
-          Register old_val = AllocTempReg();
-          if (!success()) return;
-          as_.Movq(old_val, Assembler::rax);
-          if (args.size == 0) {
-            as_.Andq(old_val, static_cast<int32_t>(0xFF));
-          } else if (args.size == 1) {
-            as_.Andq(old_val, static_cast<int32_t>(0xFFFF));
-          }
-          SetReg(args.rt, old_val);
-        }
+        // A failed CMPXCHG refreshes the low part of RAX. The unused high
+        // bits remain zero throughout retries, including an AL or AX update.
+        if (args.rt < 31) SetReg(args.rt, Assembler::rax);
         break;
       }
 
@@ -753,7 +753,12 @@
         ExitGeneratedCode(GetInsnAddr());
         as_.Bind(cont);
         // ZF=0 means CMPXCHG saw a stale RAX; retry with the refreshed one.
-        as_.Jcc(Condition::kNotEqual, *loop_top);
+        // A losing CMPXCHG has refreshed RAX. Back off only on contention.
+        auto* stored = as_.MakeLabel();
+        as_.Jcc(Condition::kEqual, *stored);
+        as_.Pause();
+        as_.Jmp(*loop_top);
+        as_.Bind(stored);
 
         // Old value in RAX. ARM W-form atomics zero-extend the loaded value
         // to 64 bits; byte/halfword CMPXCHG only refreshes AL/AX so the
@@ -838,11 +843,7 @@
           as_.SetRecoveryPoint(recovery_label);
           as_.LockCmpXchgq(mem, desired);
 
-          AssemblerBase::Label* cont = as_.MakeLabel();
-          as_.Jmp(*cont);
-          as_.Bind(recovery_label);
-          ExitGeneratedCode(GetInsnAddr());
-          as_.Bind(cont);
+          AddRecoveryExit(recovery_label);
 
           // Unpack old: low 32 → Rs (zero-extend), high 32 → Rs+1
           // (zero-extend).  Each half is written back like ARM CAS Wt, i.e.,
@@ -1000,11 +1001,7 @@
           AssemblerBase::Label* recovery_label = as_.MakeLabel();
           as_.SetRecoveryPoint(recovery_label);
           as_.Movq(pair, mem);
-          AssemblerBase::Label* cont = as_.MakeLabel();
-          as_.Jmp(*cont);
-          as_.Bind(recovery_label);
-          ExitGeneratedCode(GetInsnAddr());
-          as_.Bind(cont);
+          AddRecoveryExit(recovery_label);
           // Reservation: address = base, value = the 64-bit pair.
           as_.Movq({.base = Assembler::rbp, .disp = resv_addr_off}, base);
           as_.Movq({.base = Assembler::rbp, .disp = resv_val_off}, pair);

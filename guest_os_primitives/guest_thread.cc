@@ -53,12 +53,18 @@ NativeBridgeStaticTlsConfig g_static_tls_config;
 
 namespace {
 
-const size_t kGuestThreadPageAlignedSize = AlignUpPageSize(sizeof(GuestThread));
+const size_t kGuestThreadPageAlignedSize = AlignUpPageSize(sizeof(GuestThreadStorage));
 
 }  // namespace
 
 // static
 GuestThread* GuestThread::Create() {
+  // Android 17 x86_64 libberberis_proxy_libc.so uses these offsets directly.
+  static_assert(sizeof(GuestThread) == 0x88 && alignof(GuestThread) == 8);
+  static_assert(offsetof(GuestThread, state_) == 0x48);
+  static_assert(offsetof(GuestThread, guest_call_execution_) == 0x70);
+  static_assert(offsetof(GuestCallExecution, buf) == 0x10);
+  static_assert(sizeof(GuestThreadStorage) <= 4096);
   // ATTENTION: GuestThread is aligned on 16, as fp registers in CPUState are aligned on 16, for
   // efficient handling with aligned SSE memory access instructions. Thus, avoid using 'new', as
   // it might not honor alignment! See b/64554026.
@@ -70,7 +76,8 @@ GuestThread* GuestThread::Create() {
     return nullptr;
   }
 
-  GuestThread* thread = new (thread_storage) GuestThread;
+  auto* storage = new (thread_storage) GuestThreadStorage{};
+  GuestThread* thread = &storage->thread;
   CHECK(thread);
 
   thread->state_ = CreateThreadState();
@@ -154,7 +161,8 @@ GuestThread* GuestThread::CreateForTest(ThreadState* state) {
   if (thread_storage == MAP_FAILED) {
     return nullptr;
   }
-  GuestThread* thread = new (thread_storage) GuestThread;
+  auto* storage = new (thread_storage) GuestThreadStorage{};
+  GuestThread* thread = &storage->thread;
   thread->state_ = state;
   return thread;
 }

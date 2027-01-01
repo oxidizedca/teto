@@ -28,9 +28,16 @@
 #include "berberis/instrument/trampolines.h"
 #include "berberis/kernel_api/run_guest_syscall.h"
 #include "berberis/runtime_primitives/host_code.h"
+#include "berberis/runtime_primitives/platform.h"
 #include "berberis/runtime_primitives/translation_cache.h"
 
+#include "berberis/runtime_primitives/hot_profile.h"
+#include "berberis/runtime_primitives/jit_retire.h"
+
 namespace berberis {
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+extern "C" [[gnu::visibility("hidden")]] void berberis_entry_LiveSyscall();
+#endif
 
 namespace {
 
@@ -67,6 +74,15 @@ void GenTrampolineAdaptor(MachineCode* mc,
   as.Movq({.base = as.rbp, .disp = offsetof(ThreadState, cpu.insn_addr)}, as.rdi);
   as.Movq({.base = as.rbp, .disp = offsetof(ThreadState, residence)}, kOutsideGeneratedCode);
 
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  // This adaptor is permanent (MakeTrampolineCallable), entered by jump.
+  // No displaced body is needed by marshalling or the indirect return.
+  const bool park = hot_profile::live_mode.load(std::memory_order_relaxed);
+  if (park) {
+    as.Movq(as.rdi, as.rbp);
+    as.Call(AsHostCode(jit_retire::Park));
+  }
+#endif
   if (kInstrumentTrampolines) {
     if (auto instrument = GetOnTrampolineCall(name)) {
       as.Movq(as.rdi, as.rbp);
@@ -88,6 +104,12 @@ void GenTrampolineAdaptor(MachineCode* mc,
     }
   }
 
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  if (park) {
+    as.Movq(as.rdi, as.rbp);
+    as.Call(AsHostCode(jit_retire::Resume));
+  }
+#endif
 #ifdef __AVX__
   // Clean up dirty AVX256 state if induced by calls to runtime.
   as.Vzeroupper();
@@ -103,6 +125,14 @@ void GenTrampolineAdaptor(MachineCode* mc,
 }
 
 void EmitSyscall(x86_64::Assembler* as, GuestAddr pc) {
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  if (hot_profile::live_mode.load(std::memory_order_relaxed)) {
+    // A call here would leave an address in a reclaimable body on the stack.
+    as->Movq(as->rax, pc);
+    as->Jmp(AsHostCode(berberis_entry_LiveSyscall));
+    return;
+  }
+#endif
   // We may run guest signal handler during the syscall so insn_addr needs to be synched.
   as->Movq(as->rdi, pc);
   as->Movq({.base = as->rbp, .disp = offsetof(ThreadState, cpu.insn_addr)}, as->rdi);
@@ -121,6 +151,15 @@ void EmitSyscall(x86_64::Assembler* as, GuestAddr pc) {
   // are unlikely to overwrite insn_addr.
   EmitDirectDispatch(as, pc + 4, /*check_pending_signals=*/true);
 }
+
+// region digitalis
+// Leaves generated code to run the instruction at pc (and on, until translated code) in the
+// interpreter: the guest state must be in ThreadState, as at any region exit.
+void EmitInterpretInsn(x86_64::Assembler* as, GuestAddr pc) {
+  as->Movq(as->rax, pc);
+  as->Jmp32(kEntryInterpret);
+}
+// endregion
 
 void EmitDirectDispatch(x86_64::Assembler* as, GuestAddr pc, bool check_pending_signals) {
   // insn_addr is passed between regions in rax.
@@ -151,7 +190,9 @@ void EmitExitGeneratedCode(x86_64::Assembler* as, x86_64::Assembler::Register ta
   as->Jmp32(kEntryExitGeneratedCode);
 }
 
-void EmitIndirectDispatch(x86_64::Assembler* as, x86_64::Assembler::Register target) {
+void EmitIndirectDispatch(x86_64::Assembler* as,
+                          x86_64::Assembler::Register target,
+                          bool prefer_bextr) {
   // insn_addr is passed between regions in rax.
   if (target != as->rax) {
     as->Movq(as->rax, target);
@@ -166,26 +207,45 @@ void EmitIndirectDispatch(x86_64::Assembler* as, x86_64::Assembler::Register tar
 
   auto main_table_ptr = TranslationCache::GetInstance()->main_table_ptr();
 
-  // Rax holds insn_addr. We use target and/or rcx/rdx for scratches.
-  x86_64::Assembler::Register scratch1 = target;
-  x86_64::Assembler::Register scratch2 = as->rcx;
-  if (target == as->rax) {
-    as->Movq(as->rdx, target);
-    scratch1 = as->rdx;
-  } else if (target == as->rcx) {
-    scratch1 = as->rcx;
-    scratch2 = as->rdx;
+  // RAX retains the full guest PC for the next region. Only bits 47:24
+  // index the first level. The second level preserves all 24 low bits.
+  auto scratch1 = target == as->rax ? as->rdx : target;
+#if defined(BERBERIS_GUEST_LP64)
+  // All guest state has been committed. Use a separate caller-saved
+  // scratch to overlap the low index calculation with the child lookup.
+  // scratch2 below is always RCX or RDX. RAX keeps the original guest PC.
+  static_assert(sizeof(GuestAddr) == 8 && sizeof(std::atomic<HostCodeAddr>) == 4);
+  const auto slot = scratch1 == as->r11 ? as->r10 : as->r11;
+  as->Imull(slot, as->rax, static_cast<int32_t>(kDispatchBankMultiplier));
+  as->Andl(slot, static_cast<int32_t>(kDispatchByteMask));
+#endif
+  auto scratch2 = target == as->rcx ? as->rdx : as->rcx;
+#if defined(BERBERIS_GUEST_LP64)
+  // The shorter index extraction also helps the compact path on AMD.
+  prefer_bextr = prefer_bextr || host_platform::kIsAuthenticAMD;
+#endif
+  if (prefer_bextr && host_platform::kHasBMI) {
+    // BEXTR control is (length << 8) | start.
+    as->Movl(scratch1, (24 << 8) | 24);
+    as->Bextrq(scratch1, as->rax, scratch1);
+  } else {
+    if (target == as->rax) {
+      as->Movq(scratch1, target);
+    }
+    as->Shrq(scratch1, int8_t{24});
+    as->Andl(scratch1, 0xff'ffff);
   }
-  // scratch1 always holds insn_addr at this point.
-  as->Shrq(scratch1, int8_t{24});
-  as->Andl(scratch1, 0xff'ffff);
   as->Movq(scratch2, reinterpret_cast<uint64_t>(main_table_ptr));
   as->Movq(scratch2,
            {.base = scratch2, .index = scratch1, .scale = x86_64::Assembler::kTimesEight});
 
+#if defined(BERBERIS_GUEST_LP64)
+  as->Movl(scratch2, {.base = scratch2, .index = slot});
+#else
   as->Movq(scratch1, as->rax);
   as->Andl(scratch1, 0xff'ffff);
   as->Movl(scratch2, {.base = scratch2, .index = scratch1, .scale = x86_64::Assembler::kTimesFour});
+#endif
 
   as->Jmp(scratch2);
 }

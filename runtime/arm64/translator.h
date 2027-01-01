@@ -32,7 +32,9 @@ namespace berberis {
 HostCodePiece InstallTranslated(MachineCode* machine_code,
                                 GuestAddr pc,
                                 size_t size,
-                                const char* prefix);
+                                const char* prefix,
+                                bool counted = false,
+                                bool hot = false);
 std::tuple<bool, uint8_t> IsPcExecutable(GuestAddr pc, GuestMapShadow* guest_map_shadow);
 
 void InitTranslatorArch();

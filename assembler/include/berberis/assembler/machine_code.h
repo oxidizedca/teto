@@ -54,6 +54,129 @@ enum class RelocationType {
 
 using RecoveryMap = ForeverMap<uintptr_t, uintptr_t>;
 
+// Code pools allocate most fault PCs in increasing order. Keep the first
+// entries in each 4 KiB address range together. This is a grouping key,
+// independent of the system page size. All access uses the code pool lock.
+class PoolRecoveryMap {
+ public:
+  PoolRecoveryMap() = default;
+
+  uintptr_t& operator[](uintptr_t pc) {
+    const uintptr_t key = pc >> 12;
+    if (!cached_ || key != cached_key_) {
+      // std::map preserves node addresses on insertion. The pool keeps
+      // entries for its entire lifetime, including across region changes.
+      cached_ = &buckets_[key];
+      cached_key_ = key;
+    }
+    auto& bucket = *cached_;
+    if (pc <= bucket.high) {
+      // Repeated relocations must replace the prior target.
+      for (size_t i = 0; i < bucket.count; ++i) {
+        if (bucket.entries[i].pc == pc) return bucket.entries[i].target;
+      }
+    }
+    if (bucket.count == kCapacity) return overflow_[pc];
+    auto& slot = bucket.entries[bucket.count++];
+    slot = {pc, 0};
+    if (pc > bucket.high) bucket.high = pc;
+    return slot.target;
+  }
+
+  // Only for a failed, never published append in a single monotonically
+  // growing region, under its writer lock. The first page can be shared
+  // with earlier code. Relocations within one body need not be sorted.
+  void DiscardSuffix(uintptr_t begin) {
+    cached_ = nullptr;
+    const uintptr_t page = begin >> 12;
+    auto it = buckets_.lower_bound(page);
+    if (it != buckets_.end() && it->first == page) {
+      auto& b = it->second;
+      size_t kept = 0;
+      b.high = 0;
+      for (size_t i = 0; i < b.count; ++i) {
+        const auto& e = b.entries[i];
+        if (e.pc >= begin) continue;
+        if (b.high < e.pc) b.high = e.pc;
+        b.entries[kept++] = e;
+      }
+      b.count = kept;
+      if (kept) ++it;
+    }
+    buckets_.erase(it, buckets_.end());
+    overflow_.erase(overflow_.lower_bound(begin), overflow_.end());
+  }
+
+  [[nodiscard]] uintptr_t Lookup(uintptr_t pc) const {
+    const auto it = buckets_.find(pc >> 12);
+    if (it == buckets_.end()) return 0;
+    const auto& bucket = it->second;
+    for (size_t i = 0; i < bucket.count; ++i) {
+      if (bucket.entries[i].pc == pc) return bucket.entries[i].target;
+    }
+    if (bucket.count < kCapacity) return 0;
+    const auto extra = overflow_.find(pc);
+    return extra == overflow_.end() ? 0 : extra->second;
+  }
+
+ private:
+  static constexpr size_t kCapacity = 24;
+  struct Entry {
+    uintptr_t pc;
+    uintptr_t target;
+  };
+  struct Bucket {
+    Entry entries[kCapacity];
+    size_t count = 0;
+    uintptr_t high = 0;
+  };
+  ForeverMap<uintptr_t, Bucket> buckets_;
+  RecoveryMap overflow_;
+  Bucket* cached_ = nullptr;
+  uintptr_t cached_key_ = 0;
+  DISALLOW_COPY_AND_ASSIGN(PoolRecoveryMap);
+};
+
+// Short-lived code owns only a handful of fault sites in the common
+// case. Avoid allocating a page bucket per tiny body. Overflow retains
+// the unrestricted implementation and signal lookup remains read-only.
+class BodyRecoveryMap {
+ public:
+  // Optional metadata for a released hot body. Never retain an overflow map.
+  struct InlineSites {
+    uintptr_t pc[4], target[4];
+    size_t size;
+  };
+  bool SaveInline(InlineSites& dst) const {
+    // With four sites there may be additional entries in overflow_.
+    if (count_ >= 4) return false;
+    dst.size = count_;
+    for (size_t i = 0; i < count_; ++i) {
+      dst.pc[i] = entries_[i].pc;
+      dst.target[i] = entries_[i].target;
+    }
+    return true;
+  }
+  uintptr_t& operator[](uintptr_t pc) {
+    for (size_t i = 0; i < count_; ++i)
+      if (entries_[i].pc == pc) return entries_[i].target;
+    if (count_ == 4) return overflow_[pc];
+    auto& e = entries_[count_++];
+    e.pc = pc;
+    return e.target;
+  }
+  uintptr_t Lookup(uintptr_t pc) const {
+    for (size_t i = 0; i < count_; ++i)
+      if (entries_[i].pc == pc) return entries_[i].target;
+    return count_ == 4 ? overflow_.Lookup(pc) : 0;
+  }
+ private:
+  struct Entry { uintptr_t pc, target; };
+  Entry entries_[4]{};
+  size_t count_ = 0;
+  PoolRecoveryMap overflow_;
+};
+
 // Generated machine code for host architecture. Used by trampolines
 // and JIT translator.
 // NOTE: this class is not intended for concurrent usage by multiple threads.
@@ -83,7 +206,11 @@ class MachineCode {
 
   template <typename T>
   void Add(const T& v) {
-    memcpy(AddrAs<T>(Grow(sizeof(T))), &v, sizeof(T));
+    // The width is known here. Keep the resize and write together so the
+    // compiler can eliminate redundant initialization for small operands.
+    const size_t offset = code_.size();
+    code_.resize(offset + sizeof(T));
+    memcpy(code_.data() + offset, &v, sizeof(T));
   }
 
   template <typename T>
@@ -100,8 +227,8 @@ class MachineCode {
   }
 
   // Install to executable memory.
-  template <typename ExecRegionType>
-  void Install(ExecRegionType* exec, const uint8_t* code, RecoveryMap* recovery_map) {
+  template <typename ExecRegionType, typename Map = RecoveryMap>
+  void Install(ExecRegionType* exec, const uint8_t* code, Map* recovery_map) {
     PerformRelocations(code, recovery_map);
     exec->Write(code, AddrAs<uint8_t>(0), code_.size());
 #if defined(__riscv)
@@ -133,6 +260,10 @@ class MachineCode {
 
   // Relocate the code, in assumption it is to be installed at address 'code'.
   void PerformRelocations(const uint8_t* code, RecoveryMap* recovery_map);
+  void PerformRelocations(const uint8_t* code, PoolRecoveryMap* recovery_map);
+  [[gnu::visibility("hidden")]] void PerformRelocations(const uint8_t* code, BodyRecoveryMap* recovery_map);
+  template <typename Map>
+  void ApplyRelocations(const uint8_t* code, Map* recovery_map);
 
   Arena arena_;
   ArenaVector<uint8_t> code_;

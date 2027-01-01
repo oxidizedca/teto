@@ -574,6 +574,13 @@ std::tuple<FoldingType, berberis::MachineInsn*> InsnFolding::TryFoldContextRead(
   if (!def_map_.IsContextReadActive(def_insn_pos)) {
     return {FoldingType::kImpossible, nullptr};
   }
+  // Avoid a 32-bit memory test of a recently written 16-bit guest flag word.
+  // Only a low-halfword mask may consume the partial register load here.
+  if (insn->opcode() == kMachineOpTestlRegImm &&
+      def_insn->opcode() == kMachineOpMovwRegMemBaseDisp &&
+      (AsMachineInsnX86_64(insn)->imm() & ~uint64_t{0xffff}) == 0) {
+    return {FoldingType::kImpossible, nullptr};
+  }
   int32_t def_insn_disp = AsMachineInsnX86_64(def_insn)->disp();
   if (context_access_info_.GetContextReadUsageCount(def_insn_disp) > 1) {
     // Do not fold this load if the value has multiple users in the basic block.

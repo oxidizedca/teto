@@ -16,9 +16,10 @@
 
 #include "berberis/backend/x86_64/liveness_analyzer.h"
 
+#include <cstdint>
+
 #include "berberis/backend/x86_64/machine_ir.h"
 #include "berberis/backend/x86_64/vreg_bit_set.h"
-#include "berberis/base/algorithm.h"
 
 namespace berberis {
 
@@ -28,21 +29,25 @@ void LivenessAnalyzer::Run() {
   // IR must not change between analyzer construction and run.
   CHECK_EQ(machine_ir_->NumBasicBlocks(), live_in_.size());
   CHECK_EQ(machine_ir_->NumVReg(), NumVReg());
-  // Copy the original list in reverse order to foster faster liveness
-  // propagation from successors to predecessors.
-  // TODO(b/179708579): For better post order approximation need to implement an
-  // analog of BackwardDataFlowWorkList from High-level IR.
-  MachineBasicBlockList worklist(machine_ir_->bb_list().rbegin(),
-                                 machine_ir_->bb_list().rend(),
-                                 ArenaAllocator<MachineBasicBlock*>(machine_ir_->arena()));
+  // Pop from the back so successors usually propagate before predecessors.
+  // Track membership by id, including re-enqueuing a loop header after pop.
+  ArenaVector<MachineBasicBlock*> worklist(machine_ir_->arena());
+  worklist.reserve(machine_ir_->NumBasicBlocks());
+  ArenaVector<uint8_t> queued(machine_ir_->NumBasicBlocks(), 0, machine_ir_->arena());
+  for (auto* bb : machine_ir_->bb_list()) {
+    worklist.push_back(bb);
+    queued[bb->id()] = 1;
+  }
   while (!worklist.empty()) {
     auto* bb = worklist.back();
     worklist.pop_back();
+    queued[bb->id()] = 0;
     if (VisitBasicBlock(bb)) {
       // Since there is a change we need to process preds again.
       for (auto edge : bb->in_edges()) {
         auto* pred_bb = edge->src();
-        if (!Contains(worklist, pred_bb)) {
+        if (!queued[pred_bb->id()]) {
+          queued[pred_bb->id()] = 1;
           worklist.push_back(pred_bb);
         }
       }

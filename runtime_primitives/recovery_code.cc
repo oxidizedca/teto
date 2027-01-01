@@ -26,6 +26,8 @@
 #include "berberis/guest_state/guest_state_opaque.h"
 #include "berberis/runtime_primitives/code_pool.h"
 
+#include "berberis/runtime_primitives/jit_retire.h"
+
 namespace berberis {
 
 namespace {
@@ -62,13 +64,15 @@ uintptr_t FindRecoveryCode(uintptr_t fault_addr, ThreadState* state) {
   if (GetResidence(*state) == kInsideGeneratedCode) {
     // TODO(b/232598137): Add an interface that we'll traverse all existing code pools, and
     // hide these implementation details from the caller.
+    if (auto resume = jit_retire::LookupFault(fault_addr)) return resume;
+    if (auto resume = LookupLiveRecovery(fault_addr)) return resume;
+    if (auto resume = LookupHotRecovery(fault_addr)) return resume;
     recovery_addr = GetDefaultCodePoolInstance()->FindRecoveryCode(fault_addr);
     if (recovery_addr) {
       return recovery_addr;
     }
-    recovery_addr = GetColdCodePoolInstance()->FindRecoveryCode(fault_addr);
-    if (recovery_addr) {
-      return recovery_addr;
+    if (auto* cold = GetColdCodePoolInstance()) {
+      if (auto resume = cold->FindRecoveryCode(fault_addr)) return resume;
     }
   }
   // Extra recovery code is in read-only mode after the init, so we don't need mutexes.

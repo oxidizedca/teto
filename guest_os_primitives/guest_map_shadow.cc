@@ -28,6 +28,7 @@
 #include "berberis/base/config_globals.h"
 #include "berberis/base/forever_alloc.h"
 #include "berberis/base/large_mmap.h"
+#include "berberis/base/map_optimization.h"
 #include "berberis/base/mmap.h"
 #include "berberis/base/tracing.h"
 #include "berberis/guest_state/guest_addr.h"
@@ -105,7 +106,7 @@ bool GuestMapShadow::IsExecAddr(GuestAddr addr) const {
     return false;
   }
   uintptr_t page = addr >> kGuestPageSizeLog2;
-  return shadow_[page >> 3] & (1 << (page & 7));
+  return __atomic_load_n(shadow_ + (page >> 3), __ATOMIC_RELAXED) & (1 << (page & 7));
 }
 
 // Returns true if value changed.
@@ -116,15 +117,48 @@ bool GuestMapShadow::SetExecAddr(GuestAddr addr, int set) {
   }
   uintptr_t page = addr >> kGuestPageSizeLog2;
   uint8_t mask = 1 << (page & 7);
-  int old = shadow_[page >> 3] & mask;
-  if (set) {
-    shadow_[page >> 3] |= mask;
-    return old == 0;
-  } else {
-    shadow_[page >> 3] &= ~mask;
-    return old != 0;
-  }
+  auto* byte = shadow_ + (page >> 3);
+  if (set) return !(__atomic_fetch_or(byte, mask, __ATOMIC_RELAXED) & mask);
+  return __atomic_fetch_and(byte, static_cast<uint8_t>(~mask), __ATOMIC_RELAXED) & mask;
 }
+
+namespace {
+// Update only the affected bits. This is metadata, not guest memory.
+// Keep the original page rounding, address limit and range invalidation.
+template <bool set>
+inline bool MarkPages(uint8_t* shadow, GuestAddr start, GuestAddr end) {
+  const auto first = start >> kGuestPageSizeLog2;
+  const auto last = end > kMaxGuestAddress ? (kMaxGuestAddress >> kGuestPageSizeLog2) + 1
+                                            : end >> kGuestPageSizeLog2;
+  if (first >= last) return false;
+  auto update = [](uint8_t* p, uint8_t mask) {
+    const auto prev = __atomic_load_n(p, __ATOMIC_RELAXED);
+    if constexpr (set) {
+      if ((prev & mask) == mask) return false;
+      return (__atomic_fetch_or(p, mask, __ATOMIC_RELAXED) & mask) != mask;
+    } else {
+      if (!(prev & mask)) return false;
+      return (__atomic_fetch_and(p, static_cast<uint8_t>(~mask), __ATOMIC_RELAXED) & mask) != 0;
+    }
+  };
+  auto* p = shadow + (first >> 3);
+  const auto head = 255u << (first & 7);
+  if ((first >> 3) == ((last - 1) >> 3)) {
+    return update(p, static_cast<uint8_t>(head & (255u >> (7 - ((last - 1) & 7)))));
+  }
+  bool changed = false;
+  if (first & 7) changed = update(p++, static_cast<uint8_t>(head));
+  const auto* stop = shadow + (last >> 3);
+  constexpr uint8_t value = set ? 255 : 0;
+  while (p < stop) {
+    if (__atomic_load_n(p, __ATOMIC_RELAXED) != value)
+      changed |= __atomic_exchange_n(p, value, __ATOMIC_RELAXED) != value;
+    ++p;
+  }
+  if (last & 7) changed |= update(p, static_cast<uint8_t>((1u << (last & 7)) - 1));
+  return changed;
+}
+}  // namespace
 
 void GuestMapShadow::CopyExecutable(GuestAddr from,
                                     size_t from_size,
@@ -144,7 +178,7 @@ void GuestMapShadow::CopyExecutable(GuestAddr from,
   }
 }
 
-GuestMapShadow::GuestMapShadow() : protected_maps_(&arena_) {
+GuestMapShadow::GuestMapShadow() : batch_pages_(MapOptimizationAvailable()), protected_maps_(&arena_) {
   shadow_ = static_cast<uint8_t*>(LargeMmapImplOrDie(
       {.size = kShadowSize, .flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE}));
 }
@@ -189,10 +223,13 @@ void GuestMapShadow::SetExecutable(GuestAddr start, size_t size) {
 #endif
   // endregion
   GuestAddr end = AlignUpGuestPageSize(start + size);
-  GuestAddr pc = AlignDownGuestPageSize(start);
-  while (pc < end) {
-    SetExecAddr(pc, 1);
-    pc += kGuestPageSize;
+  if (batch_pages_) {
+    MarkPages<true>(shadow_, start, end);
+  } else {
+    for (auto pc = AlignDownGuestPageSize(start); pc < end && pc <= kMaxGuestAddress;
+         pc += kGuestPageSize) {
+      SetExecAddr(pc, 1);
+    }
   }
 }
 
@@ -206,11 +243,14 @@ void GuestMapShadow::ClearExecutable(GuestAddr start, size_t size) {
 #endif
   // endregion
   GuestAddr end = AlignUpGuestPageSize(start + size);
-  GuestAddr pc = AlignDownGuestPageSize(start);
   bool changed = false;
-  while (pc < end) {
-    changed |= SetExecAddr(pc, 0);
-    pc += kGuestPageSize;
+  if (batch_pages_) {
+    changed = MarkPages<false>(shadow_, start, end);
+  } else {
+    for (auto pc = AlignDownGuestPageSize(start); pc < end && pc <= kMaxGuestAddress;
+         pc += kGuestPageSize) {
+      changed |= SetExecAddr(pc, 0);
+    }
   }
   if (changed) {
     InvalidateGuestRange(start, end);
@@ -247,6 +287,13 @@ void GuestMapShadow::RemapExecutable(GuestAddr old_start,
 
   CopyExecutable(old_start, old_size < new_size ? old_size : new_size, new_start, new_size);
   ClearExecutable(old_start, old_size);
+}
+
+std::mutex& GuestMapShadow::MappingMutex() {
+  // As with the shadow, keep the gate valid for late native destructors
+  // and a controller that is draining during normal process teardown.
+  static auto* mutex = NewForever<std::mutex>();
+  return *mutex;
 }
 
 void GuestMapShadow::AddProtectedMapping(const void* start, const void* end) {

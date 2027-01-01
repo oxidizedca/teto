@@ -24,6 +24,10 @@
 
 #include "guest_loader_impl.h"  // MakeElfSymbolTrampolineCallable
 
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+#include "fmod_channels.inc"
+#endif
+
 namespace berberis {
 
 namespace {
@@ -43,6 +47,9 @@ void DoCustomTrampoline_rtld_db_dlactivity(HostCode callee, ThreadState* state) 
   // ATTENTION: assume struct r_debug and struct link_map are compatible!
   if (debug->r_state == r_debug::RT_CONSISTENT) {
     OnConsistentLinkMap(debug->r_map);
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+    fmod_channels::OnLinkMap(debug->r_map);
+#endif
   }
 }
 

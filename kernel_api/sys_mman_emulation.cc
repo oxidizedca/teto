@@ -21,11 +21,15 @@
 #include <sys/mman.h>
 
 #include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+
+#include "berberis/base/scoped_errno.h"
 // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
 #include <algorithm>
-#include <cstdint>
-#include <cstring>
 #include <elf.h>
 #include <unistd.h>
 #endif
@@ -35,8 +39,13 @@
 #include "berberis/base/config_globals.h"
 #include "berberis/base/prctl_helpers.h"
 #include "berberis/base/tracing.h"
+#include "berberis/guest_os_primitives/anon_pool.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
 #include "berberis/guest_state/guest_addr.h"
+
+#include "berberis/runtime_primitives/hot_profile.h"
+#include "berberis/runtime_primitives/runtime_library.h"
+#include "anon_pool.inc"
 
 namespace berberis {
 
@@ -63,14 +72,149 @@ void UpdateGuestProt(int guest_prot, void* addr, size_t length) {
 
 }  // namespace
 
-// ATTENTION: the order of mmap/mprotect/munmap and SetExecutable/ClearExecutable is essential!
-//
-// The issue here is that threads might be executing the code being munmap'ed or mprotect'ed.
-// SetExecutable/ClearExecutable should flush code cache and notify threads to restart.
-// If other thread starts translation after actual mmap/mprotect/munmap but before xbit update,
-// it might pick up an already obsolete code.
+// Unmapping and dropping execute permission must retire live translations
+// BEFORE changing host permissions. Keep only the affected bitmap bytes for
+// rollback. A normal data mapping never allocates rollback storage.
+class GuestExecRevocation {
+ public:
+  bool Prepare(void* addr, size_t size) {
+    const GuestAddr start = ToGuestAddr(addr);
+    const size_t page = config::kGuestPageSize;
+    const GuestAddr limit = GuestAddr{1} << 48;
+    if (!size || start >= limit || size > limit - start || !IsAlignedPageSize(start)) {
+      return true;  // Leave invalid parameters and errno to the host.
+    }
+    auto* shadow = GuestMapShadow::GetInstance();
+    const size_t first = start / page;
+    const size_t last = (start + size - 1) / page;
+    size_t begin = first / 8;
+    size_t end = last / 8 + 1;
+    const auto head_mask = static_cast<uint8_t>(0xffu << (first % 8));
+    const auto tail_mask = static_cast<uint8_t>(0xffu >> (7 - last % 8));
+    if (shadow->batch_pages_) {
+      // Exclude executable neighbours before deciding to allocate storage.
+      auto load = [&](size_t i) {
+        return __atomic_load_n(shadow->shadow_ + i, __ATOMIC_RELAXED);
+      };
+      if (end == begin + 1) {
+        if (!(load(begin) & head_mask & tail_mask)) return true;
+      } else {
+        if (!(load(begin) & head_mask)) ++begin;
+        if (!(load(end - 1) & tail_mask)) --end;
+        while (begin < end && !load(begin)) ++begin;
+        if (begin == end) return true;
+        while (end > begin + 1 && !load(end - 1)) --end;
+      }
+    } else if (shadow->GetExecutable(start, size) == kBitUnset) {
+      return true;
+    }
+    data_ = shadow->shadow_ + begin;
+    bytes_ = end - begin;
+    if (bytes_ > sizeof(local_)) {
+      auto* buf = Mmap(bytes_);
+      if (buf == MAP_FAILED) return false;
+      // Never put rollback storage in a hole about to be overwritten.
+      const auto scratch = ToGuestAddr(buf);
+      if (scratch < start + size && scratch + bytes_ > start) {
+        MunmapOrDie(buf, bytes_);
+        errno = ENOMEM;
+        return false;
+      }
+      backup_ = static_cast<uint8_t*>(buf);
+    } else {
+      backup_ = local_;
+    }
+    for (size_t j = 0; j < bytes_; ++j) {
+      backup_[j] = __atomic_load_n(data_ + j, __ATOMIC_RELAXED);
+    }
+    if (begin == first / 8) backup_[0] &= head_mask;
+    if (end == last / 8 + 1) backup_[bytes_ - 1] &= tail_mask;
+    shadow->ClearExecutable(start, size);
+    return true;
+  }
+
+  ~GuestExecRevocation() {
+    if (!backup_) return;
+    ScopedErrno saved;
+    if (!committed_) {
+      // Restore permission metadata only. Retired translations stay retired.
+      for (size_t i = 0; i < bytes_; ++i) {
+        if (backup_[i]) __atomic_fetch_or(data_ + i, backup_[i], __ATOMIC_RELAXED);
+      }
+    }
+    if (backup_ != local_) MunmapOrDie(backup_, bytes_);
+  }
+
+  void Commit() { committed_ = true; }
+
+  // A failed fixed replacement can already have unmapped its destination.
+  // Only ENOMEM from mincore proves a hole. An unsupported query must not
+  // erase valid metadata. This is off the successful syscall path.
+  void CheckDestination() {
+    if (!backup_) return;
+    ScopedErrno saved;
+    const size_t page = config::kGuestPageSize;
+    const size_t first = (data_ - GuestMapShadow::GetInstance()->shadow_) * 8;
+    for (size_t i = 0; i < bytes_; ++i) {
+      for (unsigned bits = backup_[i]; bits; bits &= bits - 1) {
+        const unsigned bit = __builtin_ctz(bits);
+        void* p = reinterpret_cast<void*>((first + i * 8 + bit) * page);
+        unsigned char vec;
+        if (mincore(p, page, &vec) != 0 && errno == ENOMEM) backup_[i] &= ~(1u << bit);
+      }
+    }
+  }
+
+  // Linux mprotect can apply a prefix before failing at a hole or a
+  // read-only VMA. Never restore guest execute access to that prefix.
+  // Use the current VMAs only on a failed multi-page revocation. Missing
+  // procfs or an ambiguous result leaves the original rollback intact.
+  void CheckProtection(void* addr, size_t size, int prot) {
+    const size_t page = config::kGuestPageSize;
+    if (!backup_ || size <= page || (errno != ENOMEM && errno != EACCES)) return;
+    ScopedErrno saved;
+    FILE* maps = fopen("/proc/self/maps", "re");
+    if (!maps) return;
+    const GuestAddr start = ToGuestAddr(addr);
+    GuestAddr cursor = start;
+    char line[512], perms[5];
+    uintptr_t begin, end;
+    while (fgets(line, sizeof(line), maps)) {
+      if (sscanf(line, "%lx-%lx %4s", &begin, &end, perms) != 3 || end <= cursor) continue;
+      if (begin > cursor || (perms[0] == 'r') != !!(prot & PROT_READ) ||
+          (perms[1] == 'w') != !!(prot & PROT_WRITE)) {
+        // Reached the first gap or a mapping that rejected the change.
+        // Keep the same partial revocation in the profile's executable view.
+        if (cursor > start) hot_profile::ProtectSucceeded(addr, cursor - start, prot);
+        const size_t first = (data_ - GuestMapShadow::GetInstance()->shadow_) * 8;
+        const size_t stop = cursor / page;
+        if (stop > first) {
+          const size_t full = (stop - first) / 8;
+          if (full >= bytes_) {
+            Commit();
+          } else {
+            memset(backup_, 0, full);
+            backup_[full] &= 0xffu << (stop % 8);
+          }
+        }
+        break;
+      }
+      cursor = end;
+      if (cursor >= start + size) break;
+    }
+    fclose(maps);
+  }
+
+ private:
+  uint8_t local_[640];  // Includes two partial bytes for a 16 MiB mapping.
+  uint8_t* backup_ = nullptr;
+  uint8_t* data_ = nullptr;
+  size_t bytes_ = 0;
+  bool committed_ = false;
+};
 
 void* MmapForGuest(void* addr, size_t length, int prot, int flags, int fd, off64_t offset) {
+  const int guest_flags = flags;
   // Android applications can reserve arenas larger than RAM plus swap because
   // Android init selects overcommit mode 1. Preserve that behavior per mapping
   // when running inside a desktop container, without changing the host sysctl.
@@ -79,9 +223,21 @@ void* MmapForGuest(void* addr, size_t length, int prot, int flags, int fd, off64
       (flags & MAP_ANONYMOUS) && (flags & MAP_TYPE) == MAP_PRIVATE) {
     flags |= MAP_NORESERVE;
   }
+  std::lock_guard<std::mutex> change(GuestMapShadow::MappingMutex());
+  GuestExecRevocation replaced;
+  if ((flags & MAP_FIXED) && !replaced.Prepare(addr, length)) return MAP_FAILED;
+  anon_pool::reservations::BeforeMap(addr, length, flags);
   void* result = mmap64(addr, length, ToHostProt(prot), flags, fd, offset);
-  if (result != MAP_FAILED) {
-    UpdateGuestProt(prot, result, length);
+  if (result == MAP_FAILED) {
+    replaced.CheckDestination();
+    if (flags & MAP_FIXED) hot_profile::FailedReplacement(addr, length);
+    return result;
+  }
+  replaced.Commit();
+  if (!(flags & MAP_FIXED)) {
+    anon_pool::reservations::Mapped(result, length, prot, flags, offset);
+    ScopedErrno saved;
+    anon_pool::DirectMapped(result, addr, length, prot, guest_flags, fd, offset);
   }
   // region digitalis - zero .bss partial pages for ELF segment mappings
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
@@ -190,12 +346,25 @@ void* MmapForGuest(void* addr, size_t length, int prot, int flags, int fd, off64
   }
 #endif
   // endregion
+  if (hot_profile::tracking.load(std::memory_order_relaxed))
+    hot_profile::MapSucceeded(result, length, prot, flags, fd, offset);
+  // Publish executable pages only after the ELF mapping is initialized.
+  if ((prot & PROT_EXEC) || !(flags & MAP_FIXED)) UpdateGuestProt(prot, result, length);
   return result;
 }
 
 int MunmapForGuest(void* addr, size_t length) {
-  GuestMapShadow::GetInstance()->ClearExecutable(ToGuestAddr(addr), length);
-  return munmap(addr, length);
+  std::lock_guard<std::mutex> change(GuestMapShadow::MappingMutex());
+  GuestExecRevocation old;
+  if (!old.Prepare(addr, length)) return -1;
+  anon_pool::reservations::CancelOverlap(addr, length);
+  int rc = munmap(addr, length);
+  anon_pool::reservations::AfterUnmap(addr, length, rc == 0);
+  if (rc == 0) {
+    old.Commit();
+    if (hot_profile::tracking.load(std::memory_order_relaxed)) hot_profile::Forget(addr, length);
+  }
+  return rc;
 }
 
 int MprotectForGuest(void* addr, size_t length, int prot) {
@@ -210,11 +379,42 @@ int MprotectForGuest(void* addr, size_t length, int prot) {
     return -1;
   }
 
-  UpdateGuestProt(prot, addr, length);
-  return mprotect(addr, length, ToHostProt(prot));
+  std::lock_guard<std::mutex> change(GuestMapShadow::MappingMutex());
+  GuestExecRevocation old;
+  // A permission change retaining X must never transiently look like NX to
+  // a concurrent guest reader. Invalidate code, not execution permission.
+  // Invalidate before granting W (including a possible partial failure).
+  // Invalidate again after W is gone, before allowing live promotion.
+  const bool exec = prot & PROT_EXEC;
+  const bool live = exec && hot_profile::live_mode.load(std::memory_order_relaxed);
+  auto invalidate = [&] {
+    const GuestAddr start = ToGuestAddr(addr);
+    const size_t page = config::kGuestPageSize;
+    const GuestAddr limit = GuestAddr{1} << 48;
+    if (!length || start >= limit || length > limit - start || !IsAlignedPageSize(start)) return;
+    InvalidateGuestRange(start, (start + length + page - 1) & ~(GuestAddr{page} - 1));
+  };
+  if (!exec && !old.Prepare(addr, length)) return -1;
+  if (live && (prot & PROT_WRITE)) invalidate();
+  const auto transition = anon_pool::reservations::BeforeProtect(addr, length, prot);
+  int rc = mprotect(addr, length, ToHostProt(prot));
+  if (rc == 0) {
+    old.Commit();
+    if (live && !(prot & PROT_WRITE) && hot_profile::HasWritableExecLocked(addr, length))
+      invalidate();
+    if (hot_profile::tracking.load(std::memory_order_relaxed))
+      hot_profile::ProtectSucceeded(addr, length, prot);
+    if ((prot & PROT_EXEC) && length) UpdateGuestProt(prot, addr, length);
+    transition.Commit(addr, length);
+  } else {
+    if (!(prot & PROT_EXEC)) old.CheckProtection(addr, length, prot);
+    hot_profile::FailedProtection(addr, length, prot);
+  }
+  return rc;
 }
 
 void* MremapForGuest(void* old_addr, size_t old_size, size_t new_size, int flags, void* new_addr) {
+  std::lock_guard<std::mutex> change(GuestMapShadow::MappingMutex());
   // As we drop xbit for host mmap calls, host mappings might differ from guest
   // mappings, and host mremap might work when guest mremap should not. Check in
   // advance to avoid that. Rules for checks:
@@ -235,10 +435,32 @@ void* MremapForGuest(void* old_addr, size_t old_size, size_t new_size, int flags
     }
   }
 
+  // old_size == 0 creates a shared alias. DONTUNMAP moves the pages but
+  // leaves a mapping with the original protection at the old address.
+  const bool keep_source = old_size == 0 || (flags & MREMAP_DONTUNMAP);
+  const bool source_exec = keep_source && shadow->IsExecutable(ToGuestAddr(old_addr), 1);
+  GuestExecRevocation replaced;
+  if ((flags & MREMAP_FIXED) && !replaced.Prepare(new_addr, new_size)) return MAP_FAILED;
+  anon_pool::reservations::BeforeRemap(old_addr, old_size, new_size, flags, new_addr);
   void* result = mremap(old_addr, old_size, new_size, flags, new_addr);
 
-  if (result != MAP_FAILED) {
+  if (result == MAP_FAILED) {
+    replaced.CheckDestination();
+    if (flags & MREMAP_FIXED) {
+      hot_profile::FailedReplacement(new_addr, new_size);
+      if (old_size > new_size) hot_profile::FailedReplacement(old_addr, old_size);
+    }
+    return result;
+  }
+  replaced.Commit();
+  if (!(flags & MREMAP_FIXED)) anon_pool::reservations::Forget(result, new_size);
+  if (hot_profile::tracking.load(std::memory_order_relaxed))
+    hot_profile::RemapSucceeded(old_addr, old_size, result, new_size, flags);
+  if (old_size == 0) {
+    UpdateGuestProt(source_exec ? PROT_EXEC : 0, result, new_size);
+  } else {
     shadow->RemapExecutable(ToGuestAddr(old_addr), old_size, ToGuestAddr(result), new_size);
+    if (source_exec) shadow->SetExecutable(ToGuestAddr(old_addr), old_size);
   }
   return result;
 }

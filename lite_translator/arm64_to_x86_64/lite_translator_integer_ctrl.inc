@@ -28,6 +28,89 @@
 //   ConditionalSelect, DataProc2Src, DataProc3Src, Nop, DataMemoryBarrier,
 //   IcIvau, Undefined, MteDataProc, MteLoadStore
 
+  // A non-faulting ADDS/SUBS (including CMP/CMN) may replace NZCV
+  // before any guest instruction can observe it. Inspect at most three
+  // ADD/SUB operations, stopping at both region and page boundaries.
+  // A failed translation discards the entire pass.
+  bool ReplacesNZCV(unsigned first_offset) const {
+    for (unsigned gap = 0; gap <= 2; ++gap) {
+      const unsigned distance = first_offset + 4 * gap;
+      if (params_.end_pc - pc_ < distance + 4 || (pc_ & 4095) > 4092 - distance) return false;
+      const uint32_t op = *InstructionAt(pc_ + distance);
+      const bool immediate = (op & 0x1f800000u) == 0x11000000u;
+      const bool unshifted = (op & 0x1fe0fc00u) == 0x0b000000u;
+      if (!immediate && !unshifted) return false;
+      if (((op >> 5) & 31) == 31) return false;  // No SP base.
+      if (op & (1u << 29)) return true;
+      if ((op & 31) == 31) return false;
+    }
+    return false;
+  }
+
+  // For Rd == Rn, GetReg supplies either the fixed mapping or a private
+  // spill temporary. Both can be updated in place after reading all inputs.
+  // These forms have no memory accesses or intermediate recovery points.
+  bool TryInPlace(uint32_t w, unsigned dst, unsigned src) {
+    if (dst == 31 || dst != src) return false;  // Exclude SP and ZR.
+    const bool wide = (w >> 31) != 0;
+    const unsigned rm = (w >> 16) & 31;
+    const unsigned shift = (w >> 10) & 63;
+    const bool imm = (w & 0x1f800000u) == 0x11000000u;  // ADD/SUB immediate
+    const bool logical = (w & 0x1fe0fc00u) == 0x0a000000u;  // LSL #0, no inversion
+    const bool arithmetic = (w & 0x1fe0fc00u) == 0x0b000000u;  // ADD/SUB LSL #0
+    const bool rotate = (w & 0xffe00000u) == (wide ? 0x93c00000u : 0x13800000u) &&
+                        rm == src && shift != 0 && (wide || shift < 32);  // ROR alias of EXTR
+    if (!imm && !logical && !arithmetic && !rotate) return false;
+    if (!imm && rm == 31) return false;
+
+    const Register out = GetReg(src);
+    if (!success()) return true;
+    const unsigned opc = (w >> 29) & 3;
+    const bool sub = (imm || arithmetic) && (opc & 2);
+    const bool write_flags = logical ? opc == 3 : !rotate && (opc & 1);
+    auto add_sub = [&](auto value) {
+      if (sub) {
+        if (wide) as_.Subq(out, value);
+        else as_.Subl(out, value);
+      } else {
+        if (wide) as_.Addq(out, value);
+        else as_.Addl(out, value);
+      }
+    };
+    if (rotate) {
+      if (wide) as_.Rorq(out, static_cast<int8_t>(shift));
+      else as_.Rorl(out, static_cast<int8_t>(shift));
+    } else if (imm) {
+      const int32_t k = ((w >> 10) & 4095) << ((w & (1u << 22)) ? 12 : 0);
+      add_sub(k);  // Even a zero immediate must update flags or zero-extend Wd.
+    } else {
+      const Register arg = GetReg(rm);
+      if (!success()) return true;
+      if (arithmetic) {
+        add_sub(arg);
+      } else if (opc == 1) {
+        if (wide) as_.Orq(out, arg);
+        else as_.Orl(out, arg);
+      } else if (opc == 2) {
+        if (wide) as_.Xorq(out, arg);
+        else as_.Xorl(out, arg);
+      } else {
+        if (wide) as_.Andq(out, arg);
+        else as_.Andl(out, arg);
+      }
+    }
+    if (write_flags && !ReplacesNZCV(4)) {
+      EmitStoreArmNZCV(sub);
+      KeepPackedFlags();
+    }
+    if (gp_maintainer_.IsMapped(dst)) {
+      gp_maintainer_.NoticeModified(dst);
+    } else {
+      SetReg(dst, out);
+    }
+    return true;
+  }
+
   Register AddSubImm(bool is_sub, bool set_flags, bool is_64bit,
                      Register src, uint32_t imm) {
     Register res = AllocTempReg();
@@ -53,6 +136,7 @@
     }
     if (set_flags) {
       EmitStoreArmNZCV(is_sub);
+      KeepPackedFlags();
     }
     return res;
   }
@@ -71,46 +155,41 @@
   Register LogicalImm(Decoder::LogicalImmOpcode opcode, bool is_64bit,
                       Register src, uint64_t imm) {
     Register res = AllocTempReg();
-    Register imm_reg = AllocTempReg();
-    as_.Movq(imm_reg, static_cast<int64_t>(imm));
-    if (is_64bit) {
-      as_.Movq(res, src);
+    const int32_t mask = static_cast<int32_t>(imm);
+    if (!success()) return no_register;
+    auto logical = [&](auto rhs) {
       switch (opcode) {
         case Decoder::LogicalImmOpcode::kAnd:
         case Decoder::LogicalImmOpcode::kAnds:
-          as_.Andq(res, imm_reg);
+          if (is_64bit) as_.Andq(res, rhs);
+          else as_.Andl(res, rhs);
           break;
         case Decoder::LogicalImmOpcode::kOrr:
-          as_.Orq(res, imm_reg);
+          if (is_64bit) as_.Orq(res, rhs);
+          else as_.Orl(res, rhs);
           break;
         case Decoder::LogicalImmOpcode::kEor:
-          as_.Xorq(res, imm_reg);
+          if (is_64bit) as_.Xorq(res, rhs);
+          else as_.Xorl(res, rhs);
           break;
         default:
           Undefined();
-          return no_register;
       }
+    };
+    if (is_64bit) as_.Movq(res, src);
+    else as_.Movl(res, src);
+    // A 64-bit logical immediate is sign-extended from imm32 on x86.
+    if (!is_64bit || static_cast<uint64_t>(static_cast<int64_t>(mask)) == imm) {
+      logical(mask);
     } else {
-      as_.Movl(res, src);
-      switch (opcode) {
-        case Decoder::LogicalImmOpcode::kAnd:
-        case Decoder::LogicalImmOpcode::kAnds:
-          as_.Andl(res, imm_reg);
-          break;
-        case Decoder::LogicalImmOpcode::kOrr:
-          as_.Orl(res, imm_reg);
-          break;
-        case Decoder::LogicalImmOpcode::kEor:
-          as_.Xorl(res, imm_reg);
-          break;
-        default:
-          Undefined();
-          return no_register;
-      }
+      Register tmp = GetImm(imm);
+      if (!success()) return no_register;
+      logical(tmp);
     }
     if (opcode == Decoder::LogicalImmOpcode::kAnds) {
       // ANDS/TST: x86 AND clears CF and OF, so ARM64 C=0 and V=0 naturally.
       EmitStoreArmNZCV(/*is_sub=*/false);
+      KeepPackedFlags();
     }
     return res;
   }
@@ -131,6 +210,18 @@
 
   Register MoveWideKeep(Register current, uint16_t imm16, uint8_t shift, bool is_64bit) {
     Register res = AllocTempReg();
+    // MOVK Wd replaces exactly one halfword and clears bits 63:32.
+    // A 32-bit ALU operation also discards the previous high half.
+    if (!is_64bit) {
+      if (shift == 16) {
+        as_.Movzxwl(res, current);
+      } else {
+        as_.Movl(res, current);
+        as_.Andl(res, -65536);
+      }
+      if (imm16 != 0) as_.Orl(res, static_cast<int32_t>(uint32_t{imm16} << shift));
+      return res;
+    }
     uint64_t mask = static_cast<uint64_t>(0xFFFF) << shift;
     uint64_t value = static_cast<uint64_t>(imm16) << shift;
     // Clear the 16-bit window, then OR in the new value.
@@ -140,9 +231,6 @@
     as_.Andq(res, mask_reg);
     as_.Movq(mask_reg, static_cast<int64_t>(value));
     as_.Orq(res, mask_reg);
-    if (!is_64bit) {
-      as_.Movl(res, res);  // zero-extend 32->64
-    }
     return res;
   }
 
@@ -418,17 +506,47 @@
 
   void Branch(int32_t offset) {
     is_region_end_reached_ = true;
-    ExitRegion(GetInsnAddr() + offset);
+    ExitRegionOrLoop(GetInsnAddr() + offset);
+    terminal_dispatch_ = true;
   }
 
   void BranchCond(Decoder::Condition cond, int32_t offset);  // implemented in .cc
 
-  void BranchRegister(Register target) {
+  void BranchRegister(Register target, bool is_ret) {
     is_region_end_reached_ = true;
-    ExitRegionIndirect(target);
+    // The shift/mask sequence is faster on several tiny leaf functions.
+    // Use the guest span before RET, not the size of the emitted host code.
+    constexpr GuestAddr kMinReturnPrefix = 4 * sizeof(uint32_t);
+    const bool long_return = is_ret && GetInsnAddr() >= start_pc_ &&
+                             GetInsnAddr() - start_pc_ >= kMinReturnPrefix;
+    ExitRegionIndirect(target, long_return);
+    terminal_dispatch_ = true;
+  }
+
+  // CBZ/CBNZ and TBZ/TBNZ only test the mapped load result on
+  // fall-through. Never reuse the address on back edges or after a spill.
+  void ForwardAddressAcrossGuard(Register src, int32_t offset) {
+    if (offset > 0 && !clean_address_.tested && clean_address_.next_pc == pc_ &&
+        clean_address_.value == src) {
+      clean_address_.next_pc += 4;
+      clean_address_.tested = true;
+    }
   }
 
   void CompareAndBranch(bool is_nonzero, bool is_64bit, Register src, int32_t offset) {
+    ForwardAddressAcrossGuard(src, offset);
+    // Continue straight through the common path. A taken forward guard
+    // runs with the dirty snapshot from here, including the signal poll
+    // in EmitDirectDispatch. Back edges still pass through ExitRegionOrLoop.
+    if (offset > 0 && params_.allow_dispatch && !params_.enable_self_profiling) {
+      auto* taken = as_.MakeLabel();
+      if (is_64bit) as_.Testq(src, src);
+      else as_.Testl(src, src);
+      as_.Jcc(is_nonzero ? Condition::kNotEqual : Condition::kEqual, *taken);
+      recovery_exits_.push_back({taken, pc_ + offset, ModifiedMappedRegs(), fp_dirty_,
+                                 /*interpret=*/false, /*regular_dispatch=*/true});
+      return;
+    }
     Assembler::Label* cont = as_.MakeLabel();
     // Test the register for zero/nonzero.
     if (is_64bit) {
@@ -450,11 +568,25 @@
       // Backward branch: end region to prevent infinite loops.
       is_region_end_reached_ = true;
     }
-    ExitRegion(target);
+    ExitRegionOrLoop(target);
     as_.Bind(cont);
   }
 
   void TestAndBranch(bool is_nonzero, Register src, uint8_t bit, int32_t offset) {
+    ForwardAddressAcrossGuard(src, offset);
+    // A short forward guard around a return: put the taken exit out of line.
+    // Do not elide the acquire, bit test, pending signal check or guest state writes.
+    const GuestAddr pc = GetInsnAddr();
+    if (bit < 8 && params_.allow_dispatch && offset >= 8 && offset <= 64 &&
+        params_.end_pc - pc >= static_cast<unsigned>(offset) &&
+        (pc & 4095) <= 4096u - static_cast<unsigned>(offset) &&
+        *InstructionAt(pc + offset - 4) == 0xd65f03c0u) {
+      auto* taken = as_.MakeLabel();
+      as_.Btl(src, static_cast<int8_t>(bit));
+      as_.Jcc(is_nonzero ? Condition::kCarry : Condition::kNotCarry, *taken);
+      recovery_exits_.push_back({taken, pc + offset, ModifiedMappedRegs(), fp_dirty_, /*interpret=*/false, /*regular_dispatch=*/true});
+      return;
+    }
     Assembler::Label* cont = as_.MakeLabel();
     // BT sets CF if the specified bit is set.
     if (bit >= 32) {
@@ -476,30 +608,199 @@
       // Backward branch: end region to prevent infinite loops.
       is_region_end_reached_ = true;
     }
-    ExitRegion(target);
+    ExitRegionOrLoop(target);
     as_.Bind(cont);
+  }
+
+  // Reuse only the address, never the loaded data. Loop heads and
+  // guarded leaf transitions discard this record.
+  static constexpr unsigned kNoSlot = 32;
+  struct CleanAddress {
+    GuestAddr next_pc = ~GuestAddr{0};
+    Register base = no_register;
+    Register addr = no_register;
+    Register value = no_register;
+    uint32_t bytes = 0;
+    bool tested = false;
+    unsigned slot = kNoSlot;
+    uint32_t reload_bytes = 0;
+  } clean_address_;
+  uint32_t elided_address_bytes_ = 0;
+
+  // A known constant needs no temporary before the mapping write.
+  // Commit it before the next instruction's recovery snapshot, including
+  // the case where a subsequent faulting load overwrites the same Xn.
+  void SetMappedConstant(unsigned dst, uint64_t value, uint8_t span) {
+    auto [out, unused] = GetMappedRegisterOrMap(dst);
+    if (!success()) {
+      success_ = true;
+      SetReg(dst, GetImm(value));
+      return;
+    }
+    as_.Movq(out, value);
+    gp_maintainer_.NoticeModified(dst);
+    // For proven untagged constants only, the mapped register itself
+    // is the clean address. Ordinary adjacency and alias checks apply.
+    if ((value >> 56) == 0) clean_address_ = {pc_ + span, out, out, no_register, 0};
+  }
+
+  // MOV Xd, Xm never allocates a temp if both operands have permanent
+  // mappings. Forward the cleaned pointer to the copy, or retain the old
+  // base for a move that doesn't overwrite it. Never forward a stale value.
+  void ForwardAddressAcrossMove(unsigned dst, unsigned src) {
+    if (clean_address_.next_pc != pc_ || clean_address_.slot != kNoSlot ||
+        !gp_maintainer_.IsMapped(src) || !gp_maintainer_.IsMapped(dst)) return;
+    const auto to = gp_maintainer_.GetMapped(dst);
+    const auto from = gp_maintainer_.GetMapped(src);
+    if (from == clean_address_.base) {
+      clean_address_.base = to;
+    } else if (to == clean_address_.base) {
+      return;
+    }
+    clean_address_.next_pc += 4;
   }
 
   // ARM64 TBI (Top Byte Ignore): mask the top 8 bits of an
   // address register before using it in a host x86 load/store. ARM64 ignores
   // the top byte of pointers in load/store; x86 doesn't, so we must clear it
   // ourselves. Returns a temp register holding (base & 0x00FFFFFFFFFFFFFF).
-  Register ApplyTbi(Register base) {
+  Register ApplyTbi(Register base, Register previous = no_register) {
     Register tbi = AllocTempReg();
+    if (!success()) return no_register;
+    if (tbi == previous) return tbi;
+    if (host_platform::kHasBMI2) {
+      // Zero bits 63:56 in a fresh temp, preserving the tagged base on faults.
+      if (pc_ == loop_pc_ && ReuseLoopTbiCount()) {
+        as_.Bzhiq(tbi, base, as_.rax);
+        return tbi;
+      }
+      as_.Movl(tbi, 56);
+      as_.Bzhiq(tbi, base, tbi);
+      return tbi;
+    }
     as_.Movq(tbi, base);
     as_.Shlq(tbi, static_cast<int8_t>(8));
     as_.Shrq(tbi, static_cast<int8_t>(8));
     return tbi;
   }
 
+  // The first temporary can hold the raw SP or an unmapped X register.
+  // Its host number alone is ambiguous: different spills use the same
+  // temporary. Only the immediately following access to the same guest
+  // slot can reacquire it. Allocate both temporaries before the data.
+  Register DirectAddress(unsigned src) {
+    const bool adjacent = clean_address_.next_pc == pc_;
+    const uint32_t begin = as_.pc();
+    Register base = no_register;
+    if (adjacent && clean_address_.slot == src) {
+      base = AllocTempReg();
+      if (!success()) return no_register;
+      if (base == clean_address_.base) {
+        elided_address_bytes_ += clean_address_.reload_bytes;
+      } else {
+        base = no_register;
+      }
+    }
+    const bool forwarded = base != no_register;
+    if (!forwarded) base = src == 31 ? GetSp() : GetReg(src);
+    if (!success()) return no_register;
+    const bool mapped = src != 31 && gp_maintainer_.IsMapped(src);
+    const bool reuse = forwarded || (adjacent && mapped && clean_address_.base == base);
+    const uint32_t tbi = as_.pc();
+    const bool untagged = reuse && mapped && clean_address_.addr == base;
+    Register addr = untagged ? base : ApplyTbi(base, reuse ? clean_address_.addr : no_register);
+    if (!success()) return no_register;
+    const bool reused = reuse && addr == clean_address_.addr;
+    const uint32_t bytes = reused ? clean_address_.bytes : as_.pc() - tbi;
+    const uint32_t reload = forwarded ? clean_address_.reload_bytes : tbi - begin;
+    if (reused) elided_address_bytes_ += bytes;
+    clean_address_ = {};
+    if (!params_.enable_self_profiling) {
+      clean_address_ = {pc_ + 4, base, addr, no_register, bytes};
+      if (!mapped) {
+        clean_address_.slot = src;
+        clean_address_.reload_bytes = reload;
+      }
+    }
+    return addr;
+  }
+
+  // Keep the pre-load dirty state in the recovery stub. A faulting host
+  // mov leaves its destination intact, even for LDR Xn,[Xn].
+  void LoadDirect(unsigned dst, unsigned src, int32_t offset, Decoder::LoadStoreSize size) {
+    Register addr = DirectAddress(src);
+    if (!success()) return;
+    if (dst == src) clean_address_ = {};
+    // Keep the original temporary and commit order for SP-relative loads.
+    Register out = no_register;
+    if (src != 31) {
+      out = std::get<0>(GetMappedRegisterOrMap(dst));
+      if (!success()) success_ = true;  // Full pool: fall back to LoadClean.
+    }
+    if (out == no_register) {
+      Register v = LoadClean(size, false, size == Decoder::LoadStoreSize::k64bit, addr, offset);
+      SetReg(dst, v);
+      return;
+    }
+    auto* fault = as_.MakeLabel();
+    as_.SetRecoveryPoint(fault);
+    const Assembler::Operand mem{.base = addr, .disp = offset};
+    switch (size) {
+      case Decoder::LoadStoreSize::k8bit: as_.Movzxbl(out, mem); break;
+      case Decoder::LoadStoreSize::k16bit: as_.Movzxwl(out, mem); break;
+      case Decoder::LoadStoreSize::k32bit: as_.Movl(out, mem); break;
+      case Decoder::LoadStoreSize::k64bit: as_.Movq(out, mem); break;
+    }
+    AddRecoveryExit(fault);
+    gp_maintainer_.NoticeModified(dst);
+    if (clean_address_.slot == kNoSlot) clean_address_.value = out;
+  }
+
+  void StoreDirect(unsigned data, unsigned src, int32_t offset, bool wide) {
+    Register addr = DirectAddress(src);
+    if (!success()) return;
+    // A store of the base itself writes the original tagged value.
+    Register value = data == src ? clean_address_.base : GetReg(data);
+    if (success()) {
+      StoreClean(wide ? Decoder::LoadStoreSize::k64bit : Decoder::LoadStoreSize::k32bit,
+                 addr, offset, value);
+    }
+  }
+
+  // Post-indexed LDR W/X. Keep the tagged base unchanged until the load
+  // succeeds; a fault must observe both pre-instruction guest registers.
+  void LoadAndAdvance(unsigned dst, unsigned src, int32_t delta, bool wide) {
+    LoadDirect(dst, src, 0, wide ? Decoder::LoadStoreSize::k64bit
+                                 : Decoder::LoadStoreSize::k32bit);
+    if (!success()) return;
+    // The original tagged base survives the load. In the spill case
+    // keep it in its temporary for the next access, but invalidate the
+    // cleaned address because the writeback can cross a TBI boundary.
+    const auto pointer = clean_address_.base;
+    clean_address_.addr = no_register;
+    if (!delta) return;
+    as_.Addq(pointer, delta);
+    if (gp_maintainer_.IsMapped(src)) {
+      gp_maintainer_.NoticeModified(src);
+    } else {
+      elided_address_bytes_ += clean_address_.reload_bytes;
+      SetReg(src, pointer);
+    }
+  }
+
   Register Load(Decoder::LoadStoreSize size, bool is_signed, bool is_64bit_target,
                 Register base, int32_t offset) {
-    // apply TBI mask before using base as memory operand.
-    base = ApplyTbi(base);
+    const auto clean = ApplyTbi(base);
+    if (!success()) return no_register;
+    return LoadClean(size, is_signed, is_64bit_target, clean, offset);
+  }
+
+  Register LoadClean(Decoder::LoadStoreSize size, bool is_signed, bool is_64bit_target,
+                     Register base, int32_t offset, Register out = no_register) {
     AssemblerBase::Label* recovery_label = as_.MakeLabel();
     as_.SetRecoveryPoint(recovery_label);
 
-    Register res = AllocTempReg();
+    Register res = out != no_register ? out : AllocTempReg();
     Assembler::Operand mem{.base = base, .disp = offset};
     switch (size) {
       case Decoder::LoadStoreSize::k64bit:
@@ -537,18 +838,17 @@
     }
 
     // Emit recovery code for memory faults.
-    AssemblerBase::Label* cont = as_.MakeLabel();
-    as_.Jmp(*cont);
-    as_.Bind(recovery_label);
-    ExitGeneratedCode(GetInsnAddr());
-    as_.Bind(cont);
+    AddRecoveryExit(recovery_label);
 
     return res;
   }
 
   void Store(Decoder::LoadStoreSize size, Register base, int32_t offset, Register data) {
-    // apply TBI mask before using base as memory operand.
-    base = ApplyTbi(base);
+    const auto clean = ApplyTbi(base);
+    if (success()) StoreClean(size, clean, offset, data);
+  }
+
+  void StoreClean(Decoder::LoadStoreSize size, Register base, int32_t offset, Register data) {
     AssemblerBase::Label* recovery_label = as_.MakeLabel();
     as_.SetRecoveryPoint(recovery_label);
 
@@ -569,11 +869,7 @@
     }
 
     // Emit recovery code for memory faults.
-    AssemblerBase::Label* cont = as_.MakeLabel();
-    as_.Jmp(*cont);
-    as_.Bind(recovery_label);
-    ExitGeneratedCode(GetInsnAddr());
-    as_.Bind(cont);
+    AddRecoveryExit(recovery_label);
   }
 
   Register AddImm(Register base, int32_t offset) {
@@ -599,21 +895,39 @@
     // Fix: load both halves into temps first, then commit both via SetReg.
     // LDPSW sign-extends each 32-bit element into its 64-bit target register.
     bool is_64bit_target = (size == Decoder::LoadStoreSize::k64bit) || is_signed;
-    Register val1 = Load(size, is_signed, is_64bit_target, base, 0);
+    const auto clean = ApplyTbi(base);
     if (!success()) return;
-    Register val2 = Load(size, is_signed, is_64bit_target, base,
-                         static_cast<int32_t>(scale));
+    // A fresh mapping has no uncommitted value. Until both loads
+    // succeed, its old value remains in ThreadState, including on a fault
+    // in the second load. Mapped operands and aliases keep the temp path.
+    auto destination = [this, rt1, rt2](uint8_t reg) {
+      if (!IsRegMappingEnabled() || rt1 == rt2 || reg == 31 || gp_maintainer_.IsMapped(reg))
+        return no_register;
+      auto [out, unused] = GetMappedRegisterOrMap(reg);
+      if (!success()) success_ = true;
+      return out;
+    };
+    const auto first = destination(rt1);
+    Register val1 = LoadClean(size, is_signed, is_64bit_target, clean, 0, first);
     if (!success()) return;
-    if (rt1 != 31) SetReg(rt1, val1);
-    if (rt2 != 31) SetReg(rt2, val2);
+    const auto second = destination(rt2);
+    Register val2 = LoadClean(size, is_signed, is_64bit_target, clean,
+                              static_cast<int32_t>(scale), second);
+    if (!success()) return;
+    if (first != no_register) gp_maintainer_.NoticeModified(rt1);
+    else if (rt1 != 31) SetReg(rt1, val1);
+    if (second != no_register) gp_maintainer_.NoticeModified(rt2);
+    else if (rt2 != 31) SetReg(rt2, val2);
   }
 
   void StorePair(Decoder::LoadStoreSize size, Register base, int32_t offset,
                  Register data1, Register data2, uint8_t scale) {
     UNUSED(offset);  // Already applied by caller in semantics_player.
-    Store(size, base, 0, data1);
+    const auto clean = ApplyTbi(base);
     if (!success()) return;
-    Store(size, base, static_cast<int32_t>(scale), data2);
+    StoreClean(size, clean, 0, data1);
+    if (!success()) return;
+    StoreClean(size, clean, static_cast<int32_t>(scale), data2);
   }
 
   // Apply the correct 32->64 extension to the offset
@@ -640,30 +954,45 @@
     }
   }
 
+  // An x86 address calculation also implements modular ADD with a scaled
+  // index. LEA never accesses memory or writes flags. A 32-bit destination
+  // discards the high halves of both inputs and zero-extends the result.
+  Register ScaledAdd(bool wide, Register result, Register base, Register index, uint8_t shift) {
+    if (!success()) return no_register;
+    const Assembler::Operand address{
+        .base = base, .index = index, .scale = static_cast<Assembler::ScaleFactor>(shift)};
+    if (wide) as_.Leaq(result, address);
+    else as_.Leal(result, address);
+    return result;
+  }
+
+  // Keep a single private address temp, including when the destination or
+  // stored value aliases an input. Load/Store apply TBI to the final sum.
+  Register IndexedAddress(Register base, Register index, uint8_t extend, uint8_t shift) {
+    Register addr = AllocTempReg();
+    if (!success()) return no_register;
+    if (shift <= 3 && (extend == 0b011 || extend == 0b111)) {
+      return ScaledAdd(true, addr, base, index, shift);
+    }
+    ApplyOffsetExtend(addr, index, extend);
+    if (shift <= 3) return ScaledAdd(true, addr, base, addr, shift);
+    as_.Shlq(addr, static_cast<int8_t>(shift));
+    as_.Addq(addr, base);
+    return addr;
+  }
+
   Register LoadReg(Decoder::LoadStoreSize size, bool is_signed, bool is_64bit_target,
                    Register base, Register offset_reg, uint8_t extend_type,
                    uint8_t shift_amount) {
-    // Compute address: base + extend(offset_reg) << shift_amount
-    Register addr = AllocTempReg();
+    Register addr = IndexedAddress(base, offset_reg, extend_type, shift_amount);
     if (!success()) return no_register;
-    ApplyOffsetExtend(addr, offset_reg, extend_type);
-    if (shift_amount != 0) {
-      as_.Shlq(addr, static_cast<int8_t>(shift_amount));
-    }
-    as_.Addq(addr, base);
     return Load(size, is_signed, is_64bit_target, addr, 0);
   }
 
   void StoreReg(Decoder::LoadStoreSize size, Register base, Register offset_reg,
                 uint8_t extend_type, uint8_t shift_amount, Register data) {
-    // Compute address: base + extend(offset_reg) << shift_amount
-    Register addr = AllocTempReg();
+    Register addr = IndexedAddress(base, offset_reg, extend_type, shift_amount);
     if (!success()) return;
-    ApplyOffsetExtend(addr, offset_reg, extend_type);
-    if (shift_amount != 0) {
-      as_.Shlq(addr, static_cast<int8_t>(shift_amount));
-    }
-    as_.Addq(addr, base);
     Store(size, addr, 0, data);
   }
 
@@ -798,8 +1127,13 @@
   Register LogicalShiftedReg(Decoder::LogicalShiftedRegOpcode opcode, bool is_64bit,
                               bool invert, Register src1, Register src2,
                               Decoder::ShiftType shift_type, uint8_t shift_amount) {
-    Register op2 = AllocTempReg();
-    EmitShift(op2, src2, shift_type, shift_amount, is_64bit);
+    // With no shift or inversion the ALU can read the mapped source
+    // directly. A 32-bit ALU operation only uses its low word.
+    Register op2 = src2;
+    if (shift_amount != 0 || invert) {
+      op2 = AllocTempReg();
+      EmitShift(op2, src2, shift_type, shift_amount, is_64bit);
+    }
     if (invert) {
       if (is_64bit) {
         as_.Notq(op2);
@@ -845,6 +1179,7 @@
     }
     if (opcode == Decoder::LogicalShiftedRegOpcode::kAnds) {
       EmitStoreArmNZCV(/*is_sub=*/false);
+      KeepPackedFlags();
     }
     return res;
   }
@@ -852,8 +1187,16 @@
   Register AddSubShiftedReg(bool is_sub, bool set_flags, bool is_64bit,
                              Register src1, Register src2,
                              Decoder::ShiftType shift_type, uint8_t shift_amount) {
-    Register op2 = AllocTempReg();
-    EmitShift(op2, src2, shift_type, shift_amount, is_64bit);
+    if (!is_sub && !set_flags && shift_type == Decoder::ShiftType::kLsl &&
+        shift_amount > 0 && shift_amount <= 3) {
+      return ScaledAdd(is_64bit, AllocTempReg(), src1, src2, shift_amount);
+    }
+    // An unshifted register operand needs no temporary.
+    Register op2 = src2;
+    if (shift_amount != 0) {
+      op2 = AllocTempReg();
+      EmitShift(op2, src2, shift_type, shift_amount, is_64bit);
+    }
     Register res = AllocTempReg();
     if (is_64bit) {
       as_.Movq(res, src1);
@@ -872,6 +1215,7 @@
     }
     if (set_flags) {
       EmitStoreArmNZCV(is_sub);
+      KeepPackedFlags();
     }
     return res;
   }
@@ -930,6 +1274,11 @@
         return no_register;
     }
 
+    // Extend before scaling, notably for negative SXTW indexes.
+    if (!is_sub && !set_flags && shift_amount > 0 && shift_amount <= 3) {
+      return ScaledAdd(is_64bit, ext, src1, ext, shift_amount);
+    }
+
     // Apply shift.
     if (shift_amount > 0) {
       if (is_64bit) {
@@ -961,14 +1310,16 @@
 
     if (set_flags) {
       EmitStoreArmNZCV(is_sub);
+      KeepPackedFlags();
     }
     return res;
   }
 
-  Register ConditionalSelect(Decoder::ConditionalSelectOpcode opcode, bool is_64bit,
-                              Register src1, Register src2, Decoder::Condition cond) {
-    // Prepare result = src2 (false case), then apply opcode transformation.
+  Register PrepareSelectFalse(Decoder::ConditionalSelectOpcode opcode, bool is_64bit,
+                              Register src2) {
+    // Compute the false value before touching the comparison flags.
     Register result = AllocTempReg();
+    if (!success()) return no_register;
     if (is_64bit) {
       as_.Movq(result, src2);
     } else {
@@ -1002,19 +1353,43 @@
         break;
     }
 
-    // Evaluate condition: if TRUE, overwrite result with src1. Jump over the
-    // overwrite (to done) when the condition is not met.
-    Assembler::Label* done = as_.MakeLabel();
-    EmitJumpIfCondNotMet(cond, *done);
+    return result;
+  }
 
-    // Condition is true: overwrite result with src1 (unmodified).
-    if (is_64bit) {
-      as_.Movq(result, src1);
-    } else {
-      as_.Movl(result, src1);
+  Register ConditionalSelect(Decoder::ConditionalSelectOpcode opcode, bool is_64bit,
+                              Register src1, Register src2, Decoder::Condition cond) {
+    Register result = PrepareSelectFalse(opcode, is_64bit, src2);
+    if (!success()) return no_register;
+    // A select is data flow, not control flow. Keep both input registers
+    // intact and use the already prepared (zero-extended for W) false value.
+    const unsigned code = static_cast<unsigned>(cond);
+    if (code >= 14) {  // AL and NV both select src1.
+      if (is_64bit) as_.Movq(result, src1);
+      else as_.Movl(result, src1);
+      return result;
     }
-
-    as_.Bind(done);
+    if (packed_flags_for_ != pc_) {
+      as_.Movzxwl(as_.rax, {.base = as_.rbp, .disp = offsetof(ThreadState, cpu.flags)});
+    }
+    Condition take = (code & 1) ? Condition::kNotEqual : Condition::kEqual;
+    if (code < 8) {
+      as_.Testl(as_.rax, kConditionBits[code >> 1]);
+      take = (code & 1) ? Condition::kEqual : Condition::kNotEqual;
+    } else if (code < 10) {
+      // HI is exactly (C,Z) == (1,0). LS is its complement.
+      as_.Andl(as_.rax, int32_t{CPUState::kFlagCarry | CPUState::kFlagZero});
+      as_.Cmpl(as_.rax, int32_t{CPUState::kFlagCarry});
+    } else {
+      // GE/LT test N xor V. GT/LE additionally require Z in the test.
+      const auto sign = AllocTempReg();
+      if (!success()) return no_register;
+      as_.Movl(sign, as_.rax);
+      as_.Shrl(sign, kFlagNegativeBit);
+      as_.Xorl(as_.rax, sign);
+      as_.Testl(as_.rax, code < 12 ? int32_t{1} : int32_t{1 | CPUState::kFlagZero});
+    }
+    if (is_64bit) as_.Cmovq(take, result, src1);
+    else as_.Cmovl(take, result, src1);
     return result;
   }
 
@@ -1026,6 +1401,29 @@
       case Decoder::DataProc2SrcOpcode::kLsrv:
       case Decoder::DataProc2SrcOpcode::kAsrv:
       case Decoder::DataProc2SrcOpcode::kRorv: {
+        // BMI2 uses the low 5/6 count bits, like AArch64. Leave RCX and the
+        // host stack untouched, including when either source maps to RCX.
+        // RORX takes an immediate, so keep variable rotates on the CL path.
+        if (host_platform::kHasBMI2 && opcode != Decoder::DataProc2SrcOpcode::kRorv) {
+          if (opcode == Decoder::DataProc2SrcOpcode::kLslv) {
+            if (is_64bit) as_.Shlxq(res, src1, src2);
+            else as_.Shlxl(res, src1, src2);
+          } else if (opcode == Decoder::DataProc2SrcOpcode::kLsrv) {
+            if (is_64bit) as_.Shrxq(res, src1, src2);
+            else as_.Shrxl(res, src1, src2);
+          } else {
+            if (is_64bit) as_.Sarxq(res, src1, src2);
+            else as_.Sarxl(res, src1, src2);
+          }
+          break;
+        }
+        // The shift count is already in CL; shift the destination directly.
+        if (is_64bit && opcode == Decoder::DataProc2SrcOpcode::kLsrv &&
+            src2 == Assembler::rcx && res != Assembler::rcx) {
+          as_.Movq(res, src1);
+          as_.ShrqByCl(res);
+          break;
+        }
         // save/restore rcx (now in allocator pool)
         // All variable-shift instructions use CL for the shift amount.
         as_.Subq(Assembler::rsp, 8);
@@ -1290,6 +1688,7 @@
   }
 
   void Nop() {}
+  void SpinHint() { as_.Pause(); }
 
   // DMB/DSB full barrier: x86 TSO lacks StoreLoad ordering, so a full guest
   // barrier must lower to MFENCE (the store-only/load-only variants are NOPed

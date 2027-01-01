@@ -16,6 +16,8 @@
 
 #include "berberis/interpreter/arm64/interpreter.h"
 
+#include <atomic>
+
 #include "berberis/decoder/arm64/decoder.h"
 #include "berberis/decoder/arm64/semantics_player.h"
 #include "berberis/guest_state/guest_addr.h"
@@ -43,7 +45,29 @@ void InterpretInsn(ThreadState* state) {
   interpreter.FinalizeInsn(insn_len);
 }
 
+// One slow operation can keep an entire untranslated suffix in this
+// batch on every iteration. Retry dispatch only at recurring sites.
+// The table holds no code pointers or permission decisions. Aliases and
+// racing updates can only change when the dispatcher tries to translate.
+static bool HotSimdExit(GuestAddr pc) {
+  static std::atomic<uint64_t> hints[256]{};
+  auto& hint = hints[((pc >> 2) ^ (pc >> 10)) & 255];
+  constexpr unsigned kCountBits = 6;
+  constexpr uint64_t kCountMask = (1u << kCountBits) - 1;
+  const uint64_t tag = pc << kCountBits;
+  const uint64_t old = hint.load(std::memory_order_relaxed);
+  const bool hot = old == (tag | kCountMask);
+  const uint64_t next = (old & ~kCountMask) == tag ? old + 1 : (tag | 1);
+  hint.store(hot ? 0 : next, std::memory_order_relaxed);
+  return hot;
+}
+
 void InterpretBatch(ThreadState* state, int max_insns, TranslationCache* cache) {
+  InterpretDispatchBatch(state, max_insns, cache, /*allow_jit=*/false);
+}
+
+void InterpretDispatchBatch(ThreadState* state, int max_insns, TranslationCache* cache,
+                            bool allow_jit) {
   // Create interpreter/decoder ONCE and reuse across instructions.
   // This eliminates per-instruction construction overhead (~60% of cost).
   Interpreter interpreter(state);
@@ -71,6 +95,12 @@ void InterpretBatch(ThreadState* state, int max_insns, TranslationCache* cache) 
     GuestAddr new_pc = state->cpu.insn_addr;
     if (new_pc == 0) break;
     auto code = cache->GetHostCodePtr(new_pc)->load();
+    // Retire the fault-free instruction exactly once. The ordinary
+    // dispatcher rechecks pending signals, the slot and execute permission.
+    if (i == 0 && code == kEntryNotTranslated && allow_jit && interpreter.CanRetryAfterSimd() &&
+        state->cpu.cached_fpcr == 0 && new_pc == pc + 4 && HotSimdExit(pc)) {
+      break;
+    }
     if (code != kEntryInterpret && code != kEntryNotTranslated &&
         code != kEntryTranslating) {
       break;

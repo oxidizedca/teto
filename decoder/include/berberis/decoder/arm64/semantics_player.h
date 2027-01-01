@@ -132,7 +132,12 @@ class SemanticsPlayer {
       Register ret_addr = listener_->GetImm(listener_->GetInsnAddr() + 4);
       listener_->SetReg(30, ret_addr);
     }
-    listener_->BranchRegister(target);
+    // Some backends select a different dispatch sequence for returns.
+    if constexpr (requires { listener_->BranchRegister(target, args.is_ret); }) {
+      listener_->BranchRegister(target, args.is_ret);
+    } else {
+      listener_->BranchRegister(target);
+    }
   }
 
   void CompareAndBranch(const typename Decoder::CompareAndBranchArgs& args) {
@@ -322,8 +327,16 @@ class SemanticsPlayer {
 
   void Nop() { listener_->Nop(); }
 
+  void SpinHint() requires requires(SemanticsListener& l) { l.SpinHint(); } {
+    listener_->SpinHint();
+  }
+
   // DMB/DSB full barrier (SY/ISH/...): a StoreLoad fence the host must honor.
   void DataMemoryBarrier() { listener_->DataMemoryBarrier(); }
+
+  void DmbIsh() requires requires(SemanticsListener& l) { l.DmbIsh(); } {
+    listener_->DmbIsh();
+  }
 
   // IC IVAU, Xt — invalidate the translation cache for the modified code line.
   void IcIvau(uint8_t rt) { listener_->IcIvau(rt); }
@@ -573,7 +586,9 @@ class SemanticsPlayer {
 
   void Extr(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t lsb, bool is_64bit) {
     Register src_n = GetRegOrZero(rn);
-    Register src_m = GetRegOrZero(rm);
+    // EXTR with the same guest source is the immediate ROR alias. Retain
+    // operand identity through the frontend instead of generating two reads.
+    Register src_m = rn == rm ? src_n : GetRegOrZero(rm);
     Register result = listener_->Extr(src_n, src_m, lsb, is_64bit);
     SetRegOrIgnore(rd, result);
   }

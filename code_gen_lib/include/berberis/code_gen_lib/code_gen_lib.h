@@ -43,8 +43,13 @@ void EmitIndirectJump(Assembler* as, Assembler::Register target);
 
 #elif defined(__x86_64__)
 void EmitSyscall(x86_64::Assembler* as, GuestAddr pc);
+// region digitalis
+void EmitInterpretInsn(x86_64::Assembler* as, GuestAddr pc);
+// endregion
 void EmitDirectDispatch(x86_64::Assembler* as, GuestAddr pc, bool check_pending_signals);
-void EmitIndirectDispatch(x86_64::Assembler* as, x86_64::Assembler::Register target);
+void EmitIndirectDispatch(x86_64::Assembler* as,
+                          x86_64::Assembler::Register target,
+                          bool prefer_bextr = false);
 void EmitExitGeneratedCode(x86_64::Assembler* as, x86_64::Assembler::Register target);
 void EmitAllocStackFrame(x86_64::Assembler* as, uint32_t frame_size);
 void EmitFreeStackFrame(x86_64::Assembler* as, uint32_t frame_size);

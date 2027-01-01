@@ -256,7 +256,22 @@ class Assembler : public x86_32_or_x86_64::Assembler<Assembler> {
 
 #endif
 
+  void Vplzcntd(XMMRegister dst, XMMRegister src) { EmitEvexCount(0x44, dst, src); }
+  void Vpopcntb(XMMRegister dst, XMMRegister src) { EmitEvexCount(0x54, dst, src); }
+
  private:
+  // EVEX.128.66.0F38.W0, register operands XMM0..15, no opmask or broadcast.
+  void EmitEvexCount(uint8_t opcode, XMMRegister dst, XMMRegister src) {
+    DCHECK_LT(dst.num_, 16);
+    DCHECK_LT(src.num_, 16);
+    Emit8(0x62);
+    Emit8(0xf2 ^ ((dst.num_ & 8) << 4) ^ ((src.num_ & 8) << 2));
+    Emit8(0x7d);
+    Emit8(0x08);
+    Emit8(opcode);
+    EmitModRM(dst, src);
+  }
+
   Assembler() = delete;
   Assembler(const Assembler&) = delete;
   Assembler(Assembler&&) = delete;

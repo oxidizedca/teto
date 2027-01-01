@@ -17,38 +17,67 @@
 #ifndef BERBERIS_BACKEND_X86_64_VREG_BIT_SET_H_
 #define BERBERIS_BACKEND_X86_64_VREG_BIT_SET_H_
 
+#include <algorithm>
+#include <bit>
 #include <cstddef>
+#include <cstdint>
 
 #include "berberis/backend/x86_64/machine_ir.h"
 #include "berberis/base/arena_vector.h"
 
 namespace berberis::x86_64 {
 
-// TODO(b/179708579): Use something with fast bitwise operators like std::bitset,
-// but with the dynamic size.
+// Dynamically sized register set with word-wise union and iteration.
 class VRegBitSet {
  public:
-  VRegBitSet(size_t size, Arena* arena) : bit_set_(size, false, arena) {}
+  VRegBitSet(size_t size, Arena* arena)
+      : size_(size), words_((size + 63) / 64, uint64_t{0}, arena) {}
 
-  void Set(MachineReg reg) { bit_set_[reg.GetVRegIndex()] = true; }
-  void Reset(MachineReg reg) { bit_set_[reg.GetVRegIndex()] = false; }
-  void Clear() { bit_set_.clear(); }
-  size_t Size() const { return bit_set_.size(); }
+  void Set(MachineReg reg) {
+    const auto i = reg.GetVRegIndex();
+    DCHECK_LT(i, size_);
+    words_[i / 64] |= uint64_t{1} << (i % 64);
+  }
+  void Reset(MachineReg reg) {
+    const auto i = reg.GetVRegIndex();
+    DCHECK_LT(i, size_);
+    words_[i / 64] &= ~(uint64_t{1} << (i % 64));
+  }
+  // RemoveDeadCode reuses this set across blocks. Preserve its logical size.
+  void Clear() { std::fill(words_.begin(), words_.end(), uint64_t{0}); }
+  size_t Size() const { return size_; }
 
-  bool operator[](MachineReg reg) const { return bit_set_[reg.GetVRegIndex()]; }
+  bool operator[](MachineReg reg) const {
+    const auto i = reg.GetVRegIndex();
+    DCHECK_LT(i, size_);
+    return words_[i / 64] & (uint64_t{1} << (i % 64));
+  }
+
+  // Padding bits in the last word start clear and are never set.
+  size_t Next(size_t first) const {
+    if (first >= size_) return size_;
+    size_t index = first / 64;
+    uint64_t bits = words_[index] & (~uint64_t{0} << (first % 64));
+    while (!bits) {
+      if (++index == words_.size()) return size_;
+      bits = words_[index];
+    }
+    return index * 64 + std::countr_zero(bits);
+  }
 
   VRegBitSet& operator|=(const VRegBitSet& other) {
-    CHECK_EQ(this->bit_set_.size(), other.bit_set_.size());
-    for (size_t i = 0; i < this->bit_set_.size(); i++) {
-      this->bit_set_[i] = this->bit_set_[i] || other.bit_set_[i];
-    }
+    CHECK_EQ(size_, other.size_);
+    for (size_t i = 0; i < words_.size(); ++i) words_[i] |= other.words_[i];
     return *this;
   }
 
-  bool operator!=(const VRegBitSet& other) const { return this->bit_set_ != other.bit_set_; }
+  bool operator!=(const VRegBitSet& other) const {
+    return size_ != other.size_ || words_ != other.words_;
+  }
 
  private:
-  ArenaVector<bool> bit_set_;
+  size_t size_;
+  ArenaVector<uint64_t> words_;
 };
 
 }  // namespace berberis::x86_64

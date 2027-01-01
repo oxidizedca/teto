@@ -16,6 +16,7 @@
 
 #include "berberis/base/memfd_backed_mmap.h"
 
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -25,7 +26,9 @@
 #include "berberis/base/fd.h"
 #include "berberis/base/large_mmap.h"
 #include "berberis/base/logging.h"
+#include "berberis/base/map_optimization.h"
 #include "berberis/base/mmap.h"
+#include "berberis/base/scoped_errno.h"
 
 namespace berberis {
 
@@ -38,15 +41,6 @@ int CreateAndFillMemfd(const char* name, size_t memfd_file_size, T value) {
   CHECK_EQ(memfd_file_size % sizeof(value), 0);
   CHECK_EQ(memfd_file_size % kPageSize, 0);
 
-  // Use intermediate map to fully initialize file content. It lets compiler
-  // optimize the loop below and limits WriteFully to fd to one call. Running
-  // the Memfd.uintptr_t test on this showed 4x performance improvement.
-  T* memfd_file_content = static_cast<T*>(MmapOrDie(memfd_file_size));
-
-  for (size_t i = 0; i < memfd_file_size / sizeof(value); ++i) {
-    memfd_file_content[i] = value;
-  }
-
   int memfd = CreateMemfdOrDie(name);
   // region digitalis
   // These memfds back translator-internal tables (TableOfTables keeps the
@@ -57,9 +51,28 @@ int CreateAndFillMemfd(const char* name, size_t memfd_file_size, T value) {
   TagHostOwnedFdUnsafe(memfd);
   // endregion
 
-  WriteFullyOrDie(memfd, memfd_file_content, memfd_file_size);
-
-  MunmapOrDie(memfd_file_content, memfd_file_size);
+  // Reserve real backing before touching a shared page. Mode 0 also
+  // extends the file. A sparse ftruncate alone can fault with SIGBUS.
+  // The temporary writer is the only shared view. Readers still use COW.
+  ScopedErrno saved;
+  void* buffer = MAP_FAILED;
+  if (MapOptimizationAvailable() && fallocate(memfd, 0, 0, memfd_file_size) == 0) {
+    buffer = mmap(nullptr, memfd_file_size, PROT_READ | PROT_WRITE, MAP_SHARED, memfd, 0);
+    // Match the position left by WriteFullyOrDie. On failure the offset
+    // remains zero, so the old path can populate this same host-owned fd.
+    if (buffer != MAP_FAILED && lseek(memfd, memfd_file_size, SEEK_SET) < 0) {
+      MunmapOrDie(buffer, memfd_file_size);
+      buffer = MAP_FAILED;
+    }
+  }
+  const bool direct = buffer != MAP_FAILED;
+  if (!direct) buffer = MmapOrDie(memfd_file_size);
+  auto* content = static_cast<T*>(buffer);
+  for (size_t i = 0; i < memfd_file_size / sizeof(value); ++i) {
+    content[i] = value;
+  }
+  if (!direct) WriteFullyOrDie(memfd, buffer, memfd_file_size);
+  MunmapOrDie(buffer, memfd_file_size);
 
   return memfd;
 }

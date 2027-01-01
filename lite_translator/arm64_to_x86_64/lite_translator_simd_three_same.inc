@@ -24,7 +24,162 @@
 // Methods:
 //   AdvSimdThreeSame
 
-  void AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args) {
+  // Pair adjacent lanes of Vn, followed by adjacent lanes of Vm.
+  void FpPairwiseMinMax(const Decoder::AdvSimdThreeSameArgs& args, bool is_max) {
+    if (args.is_fp16 || args.size > 1 || (args.size == 1 && !args.q)) {
+      Undefined();
+      return;
+    }
+    const bool is_double = args.size == 1;
+    auto even = AllocTempSimdReg();
+    auto odd = AllocTempSimdReg();
+    auto tmp = AllocTempSimdReg();
+    auto other = AllocTempSimdReg();
+    auto zero = AllocTempSimdReg();
+    auto bias = AllocTempSimdReg();
+    auto bits = AllocTempReg();
+    using Op = Decoder::AdvSimdThreeSameOpcode;
+    const bool numeric = args.opcode == Op::kFmaxnmpV || args.opcode == Op::kFminnmpV;
+    auto payload = numeric ? no_simd_register : AllocTempSimdReg();
+    auto replace = numeric ? no_simd_register : AllocTempSimdReg();
+    if (!success()) return;
+
+    LoadVReg(even, args.rn);
+    LoadVReg(tmp, args.rm);
+    if (is_double) {
+      as_.Movdqa(odd, even);
+      as_.Punpcklqdq(even, tmp);
+      as_.Punpckhqdq(odd, tmp);
+    } else if (args.q) {
+      as_.Movdqa(odd, even);
+      as_.Shufps(even, tmp, static_cast<int8_t>(0x88));  // n0 n2 m0 m2
+      as_.Shufps(odd, tmp, static_cast<int8_t>(0xdd));   // n1 n3 m1 m3
+    } else {
+      // Discard inactive lanes before any check or FP operation.
+      as_.Punpckldq(even, tmp);                          // n0 m0 n1 m1
+      as_.Pshufd(odd, even, static_cast<int8_t>(0xee));  // n1 m1 n1 m1
+    }
+
+    // Resolve quiet NaNs using integer operations. Never feed them to
+    // MAXPS/MINPS, which could raise the host invalid-operation flag.
+    {
+      const int8_t shift = is_double ? 20 : 23;
+      as_.Pcmpeqd(zero, zero);
+      as_.Psrld(zero, shift);  // exponent and quiet bit are all ones
+      auto quiet_mask = [&](SimdRegister dst, SimdRegister src) {
+        as_.Movdqa(dst, src);
+        as_.Pslld(dst, int8_t{1});
+        as_.Psrld(dst, shift);
+        as_.Pcmpeqd(dst, zero);
+        if (is_double) as_.Pshufd(dst, dst, static_cast<int8_t>(0xf5));
+      };
+      quiet_mask(tmp, even);
+      quiet_mask(other, odd);
+      if (numeric) {
+        // A lone quiet NaN loses. Two quiet NaNs swap places and still
+        // trigger the original instruction's interpreter exit below.
+        as_.Movdqa(bias, even);
+        as_.Pxor(bias, odd);
+        as_.Pand(tmp, bias);
+        as_.Pand(other, bias);
+        as_.Pxor(even, tmp);
+        as_.Pxor(odd, other);
+      } else {
+        // Clear each quiet input separately. Any signalling NaN or
+        // subnormal opposite it must still reach the exceptional guard.
+        as_.Movdqa(replace, tmp);
+        as_.Por(replace, other);
+        as_.Movdqa(payload, even);
+        as_.Pand(payload, tmp);
+        as_.Pxor(even, payload);
+        as_.Pand(other, odd);
+        as_.Pxor(odd, other);
+        as_.Pandn(tmp, other);
+        as_.Por(payload, tmp);  // prefer the left quiet NaN
+        auto* ready = as_.MakeLabel();
+        as_.Testl({.base = Assembler::rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr)},
+                  int32_t{1 << 25});
+        as_.Jcc(Assembler::Condition::kZero, *ready);
+        // FPCR.DN: the default NaN has a positive sign and only the
+        // exponent and quiet bit set.
+        as_.Movdqa(payload, replace);
+        if (is_double) {
+          as_.Psrlq(payload, int8_t{52});
+          as_.Psllq(payload, int8_t{51});
+        } else {
+          as_.Psrld(payload, int8_t{23});
+          as_.Pslld(payload, int8_t{22});
+        }
+        as_.Bind(ready);
+      }
+    }
+
+    // Hand remaining NaNs (including DN and signalling order) and
+    // subnormals (FZ, IDC) to the interpreter before touching MXCSR or Vd.
+    // In each lane's high dword, shift off the sign and increment the
+    // exponent modulo its width. Dropping its low bit then gives zero
+    // exactly for the original zero and all-ones exponents.
+    const int8_t shift = is_double ? 21 : 24;
+    as_.Pxor(zero, zero);
+    as_.Movl(bits, int32_t{1} << shift);
+    as_.Movd(bias, bits);
+    as_.Pshufd(bias, bias, int8_t{0});
+    auto select_special = [&](SimdRegister dst, SimdRegister src) {
+      as_.Movdqa(dst, src);
+      as_.Pslld(dst, int8_t{1});
+      as_.Paddd(dst, bias);
+      as_.Psrld(dst, static_cast<int8_t>(shift + 1));
+      as_.Pcmpeqd(dst, zero);
+      if (is_double) as_.Pshufd(dst, dst, static_cast<int8_t>(0xf5));
+      as_.Pand(dst, src);
+    };
+    select_special(tmp, even);
+    select_special(other, odd);
+    as_.Por(tmp, other);
+    // Keep only fraction bits. Signed zeros and infinities stay in Lite.
+    if (is_double) as_.Psllq(tmp, int8_t{12});
+    else as_.Pslld(tmp, int8_t{9});
+    as_.Pcmpeqd(tmp, zero);
+    as_.Movmskps(bits, tmp);
+    as_.Cmpl(bits, int32_t{15});
+    auto* slow = as_.MakeLabel();
+    as_.Jcc(Condition::kNotEqual, *slow);
+    recovery_exits_.push_back(
+        {slow, GetInsnAddr(), ModifiedMappedRegs(), fp_dirty_, /*interpret=*/true});
+
+    // The numeric and propagating forms agree here. SSE selects its
+    // second operand on ties. Combine both orders to select +0 for max
+    // and -0 for min when signs differ, preserving same-sign zero pairs.
+    as_.Movdqa(tmp, odd);
+    if (is_max) {
+      if (is_double) {
+        as_.Maxpd(tmp, even);
+        as_.Maxpd(even, odd);
+      } else {
+        as_.Maxps(tmp, even);
+        as_.Maxps(even, odd);
+      }
+      as_.Pand(even, tmp);
+    } else {
+      if (is_double) {
+        as_.Minpd(tmp, even);
+        as_.Minpd(even, odd);
+      } else {
+        as_.Minps(tmp, even);
+        as_.Minps(even, odd);
+      }
+      as_.Por(even, tmp);
+    }
+    if (!numeric) {
+      as_.Pandn(replace, even);
+      as_.Por(replace, payload);
+      even = replace;
+    }
+    if (!args.q) MaskLow64(even);
+    StoreVReg(args.rd, even);
+  }
+
+  void AdvSimdThreeSameLowering(const Decoder::AdvSimdThreeSameArgs& args) {
     // JIT for common SIMD three-same ops.
     //
     // Implements MUL/MLA/MLS/ADD/SUB/AND/ORR/EOR/CMEQ at the lane sizes
@@ -570,6 +725,7 @@
         return;
       }
       case Decoder::AdvSimdThreeSameOpcode::kAnd: {
+        NonRaisingSimdScope integer(this);
         SimdRegister xn = AllocTempSimdReg();
         SimdRegister xm = AllocTempSimdReg();
         if (!success()) { return; }
@@ -581,6 +737,7 @@
         return;
       }
       case Decoder::AdvSimdThreeSameOpcode::kOrr: {
+        NonRaisingSimdScope integer(this);
         SimdRegister xn = AllocTempSimdReg();
         SimdRegister xm = AllocTempSimdReg();
         if (!success()) { return; }
@@ -592,6 +749,7 @@
         return;
       }
       case Decoder::AdvSimdThreeSameOpcode::kEor: {
+        NonRaisingSimdScope integer(this);
         SimdRegister xn = AllocTempSimdReg();
         SimdRegister xm = AllocTempSimdReg();
         if (!success()) { return; }
@@ -1461,7 +1619,7 @@
           SimdRegister xn = AllocTempSimdReg();
           SimdRegister xm = AllocTempSimdReg();
           if (!success()) { return; }
-          LoadVReg(xn, args.rn);
+          LoadFpFirst(xn, args.rn, FpShape::kVector);
           LoadVReg(xm, args.rm);
           if (is_double) {
             switch (args.opcode) {
@@ -1482,7 +1640,11 @@
           }
           // .2S (q=0, FP32 only) zeroes the upper 64 bits of the destination.
           if (!args.q) MaskLow64(xn);
-          StoreVReg(args.rd, xn);
+          if (args.opcode == Decoder::AdvSimdThreeSameOpcode::kFdivV) {
+            StoreVReg(args.rd, xn);
+          } else {
+            StoreFpResult(args.rd, xn, FpShape::kVector);
+          }
           return;
         }
         if (!host_platform::kHasF16C) { Undefined(); return; }
@@ -1823,70 +1985,7 @@
           if (!success()) { return; }
           LoadVReg(xn, args.rn);
           LoadVReg(xm, args.rm);
-          // ARM FMAX/FMAXNM are computed as -FMIN(-a,-b). x86 MAXPS/MINPS return
-          // the SECOND source on a +-0 tie (OR-of-signs), which is correct only
-          // for FMIN (most-negative). Negating inputs+output makes FMAX reuse the
-          // FMIN lowering and get ARM's AND-of-signs (most-positive) for the +-0
-          // tie; because the negation is applied twice, a propagated-NaN's sign
-          // is preserved too. FMIN/FMINNM are already correct, so no negation.
-          SimdRegister sign_mask = no_simd_register;
-          if (is_max) {
-            sign_mask = AllocTempSimdReg();
-            if (sign_mask == no_simd_register) { success_ = false; return; }
-            as_.Pcmpeqd(sign_mask, sign_mask);
-            if (is_double) as_.Psllq(sign_mask, static_cast<int8_t>(63));
-            else as_.Pslld(sign_mask, static_cast<int8_t>(31));
-            as_.Pxor(xn, sign_mask);
-            as_.Pxor(xm, sign_mask);
-          }
-          auto cmpunord = [&](SimdRegister dst, SimdRegister src) {
-            if (is_double) as_.Cmpunordpd(dst, src); else as_.Cmpunordps(dst, src);
-          };
-          // Always FMIN now (FMAX reaches here with negated operands).
-          auto minmax = [&](SimdRegister dst, SimdRegister src) {
-            if (is_double) as_.Minpd(dst, src); else as_.Minps(dst, src);
-          };
-          if (!is_nm) {
-            // FMAX / FMIN — NaN-propagating: maxab|maxba|OR.
-            SimdRegister tmp = AllocTempSimdReg();
-            if (!success()) { return; }
-            as_.Movdqa(tmp, xm);
-            minmax(tmp, xn);
-            minmax(xn, xm);
-            as_.Por(xn, tmp);
-          } else {
-            // FMAXNM / FMINNM — substitute NaN-lanes with the other operand,
-            // then min/max.
-            SimdRegister t_mask_a = AllocTempSimdReg();
-            SimdRegister t_mask_b = AllocTempSimdReg();
-            SimdRegister t_an_sub = AllocTempSimdReg();
-            SimdRegister t_bn_sub = AllocTempSimdReg();
-            if (!success()) { return; }
-            as_.Movdqa(t_mask_a, xn);
-            cmpunord(t_mask_a, t_mask_a);   // 1s where a is NaN
-            as_.Movdqa(t_mask_b, xm);
-            cmpunord(t_mask_b, t_mask_b);   // 1s where b is NaN
-            as_.Movdqa(t_an_sub, t_mask_a);
-            as_.Pand(t_an_sub, xm);          // mask_a & b
-            as_.Movdqa(t_bn_sub, t_mask_b);
-            as_.Pand(t_bn_sub, xn);          // mask_b & a
-            as_.Pandn(t_mask_a, xn);         // ~mask_a & a
-            as_.Pandn(t_mask_b, xm);         // ~mask_b & b
-            as_.Por(t_mask_a, t_an_sub);     // a' in t_mask_a
-            as_.Por(t_mask_b, t_bn_sub);     // b' in t_mask_b
-            // minab|minba|OR so the +-0 tie gets OR-of-signs (most-negative,
-            // ARM's FMINNM rule), not x86's "return 2nd source on tie". The
-            // operands are NaN-free here (NaN lanes were substituted above).
-            SimdRegister t_nm = AllocTempSimdReg();
-            if (!success()) { return; }
-            as_.Movdqa(t_nm, t_mask_b);
-            minmax(t_nm, t_mask_a);          // min(b', a')
-            minmax(t_mask_a, t_mask_b);      // min(a', b')
-            as_.Por(t_mask_a, t_nm);
-            as_.Movdqa(xn, t_mask_a);
-          }
-          // Negate the FMIN result back to obtain FMAX = -FMIN(-a,-b).
-          if (is_max) as_.Pxor(xn, sign_mask);
+          if (!EmitArmFpMinMax(xn, xm, is_max, is_nm, is_double)) { return; }
           // .2S (q=0, FP32 only) zeroes upper 64 bits of the destination.
           if (!args.q) MaskLow64(xn);
           StoreVReg(args.rd, xn);
@@ -2396,14 +2495,14 @@
         const bool is_double = (args.size & 1);
         if (is_double && !args.q) { success_ = false; return; }
 
+        SimdRegister xmm_d = AllocTempSimdReg();
         SimdRegister xmm_n = AllocTempSimdReg();
         SimdRegister xmm_m = AllocTempSimdReg();
-        SimdRegister xmm_d = AllocTempSimdReg();
         if (!success()) { return; }
 
+        LoadFpFirst(xmm_d, args.rd, FpShape::kVector);
         LoadVReg(xmm_n, args.rn);
         LoadVReg(xmm_m, args.rm);
-        LoadVReg(xmm_d, args.rd);
 
         const bool is_fmls =
             (args.opcode == Decoder::AdvSimdThreeSameOpcode::kFmlsV);
@@ -2417,7 +2516,7 @@
         }
 
         if (!args.q) MaskLow64(xmm_d);
-        StoreVReg(args.rd, xmm_d);
+        StoreFpResult(args.rd, xmm_d, FpShape::kVector);
         return;
       }
       // FRECPS / FRSQRTS vector three-same (FP32 .2S/.4S, FP64 .2D).
@@ -2600,6 +2699,81 @@
 
         LoadVReg(xmm_n, args.rn);
         LoadVReg(xmm_m, args.rm);
+
+        // Never multiply a zero/infinity pair, even speculatively. MXCSR
+        // would record invalid before a later select could replace the result.
+        if (!is_double && host_platform::kHasSSE4_1) {
+          auto tmp = AllocTempReg();
+          auto bits = AllocTempReg();
+          if (!success()) return;
+          auto* slow = as_.MakeLabel();
+          if (!is_frecps) {
+            // The rounded FMA followed by division can disagree with the
+            // interpreter under directed rounding. Preserve its exact result.
+            as_.Movl(tmp, {.base = Assembler::rbp, .disp = offsetof(ThreadState, cpu.cached_fpcr)});
+            as_.Testl(tmp, int32_t{3 << 22});
+            as_.Jcc(Assembler::Condition::kNotZero, *slow);
+          }
+          if (!args.q) {
+            MaskLow64(xmm_n);
+            MaskLow64(xmm_m);
+          }
+          // Unsigned maximum after shifting out the sign. An exponent of
+          // 255 in either source requires special handling in that lane.
+          as_.Movdqa(xmm_mul, xmm_n);
+          as_.Movdqa(xmm_iu, xmm_m);
+          as_.Pslld(xmm_mul, int8_t{1});
+          as_.Pslld(xmm_iu, int8_t{1});
+          as_.Movdqa(xmm_special, xmm_mul);
+          as_.Pmaxud(xmm_special, xmm_iu);
+          auto exponent = AllocTempSimdReg();
+          if (!success()) return;
+          as_.Movl(tmp, int32_t{-0x01000000});
+          as_.Movd(exponent, tmp);
+          as_.Pshufd(exponent, exponent, int8_t{0});
+          auto* finite = as_.MakeLabel();
+          auto high = AllocTempSimdReg();
+          if (!success()) return;
+          as_.Movdqa(high, xmm_special);
+          as_.Pand(high, exponent);
+          as_.Pcmpeqd(high, exponent);
+          as_.Movmskps(bits, high);
+          as_.Testl(bits, bits);
+          as_.Jcc(Assembler::Condition::kZero, *finite);
+
+          // Only accept an exact (+/-0, +/-Inf) cross. Let the existing
+          // interpreter process NaNs, other infinities and DAZ edge cases.
+          as_.Pminud(xmm_mul, xmm_iu);
+          as_.Pxor(xmm_iu, xmm_iu);
+          as_.Pcmpeqd(xmm_mul, xmm_iu);
+          as_.Pcmpeqd(xmm_special, exponent);
+          as_.Pand(xmm_mul, xmm_special);
+          as_.Movmskps(tmp, xmm_mul);
+          as_.Cmpl(tmp, bits);
+          as_.Jcc(Assembler::Condition::kNotEqual, *slow);
+          recovery_exits_.push_back(
+              {slow, GetInsnAddr(), ModifiedMappedRegs(), fp_dirty_, /*interpret=*/true});
+          // Both FMA sources become +0. This gives exactly 2 or 3/2.
+          as_.Movdqa(xmm_special, xmm_mul);
+          as_.Pandn(xmm_mul, xmm_n);
+          as_.Pandn(xmm_special, xmm_m);
+          as_.Movdqa(xmm_n, xmm_mul);
+          as_.Movdqa(xmm_m, xmm_special);
+          as_.Bind(finite);
+          as_.Movl(tmp, k_fma_bits_s);
+          as_.Movd(xmm_mul, tmp);
+          as_.Pshufd(xmm_mul, xmm_mul, int8_t{0});
+          as_.Vfnmadd231ps(xmm_mul, xmm_n, xmm_m);
+          if (!is_frecps) {
+            as_.Movl(tmp, two_bits_s);
+            as_.Movd(xmm_m, tmp);
+            as_.Pshufd(xmm_m, xmm_m, int8_t{0});
+            as_.Divps(xmm_mul, xmm_m);
+          }
+          if (!args.q) MaskLow64(xmm_mul);
+          StoreVReg(args.rd, xmm_mul);
+          return;
+        }
 
         // mul = a * b (only its NaN bit is observed via cmpunord below).
         as_.Movdqa(xmm_mul, xmm_n);
@@ -3143,6 +3317,37 @@
         }
         const bool is_signed =
             (args.opcode == Decoder::AdvSimdThreeSameOpcode::kSshl);
+        if (args.size == 0b10 && host_platform::kVectorCapabilities.dword_shifts) {
+          NonRaisingSimdScope integer(this);
+          auto data = AllocTempSimdReg();
+          auto count = AllocTempSimdReg();
+          auto left = AllocTempSimdReg();
+          auto right = AllocTempSimdReg();
+          if (!success()) return;
+          LoadVReg(data, args.rn);
+          LoadVReg(count, args.rm);
+          // Only the low signed byte of each guest count is significant.
+          // A negative count is an oversized unsigned left shift (zero).
+          as_.Pslld(count, int8_t{24});
+          as_.Psrad(count, int8_t{24});
+          as_.Vpsllvd(left, data, count);
+          as_.Pxor(right, right);
+          as_.Psubd(right, count);
+          if (is_signed) {
+            // Suppress the sign fill produced by an oversized right shift
+            // on lanes that actually shift left.
+            as_.Vpsravd(right, data, right);
+            as_.Psrad(count, int8_t{31});
+            as_.Pand(right, count);
+          } else {
+            // For count zero both halves equal data, so OR is still correct.
+            as_.Vpsrlvd(right, data, right);
+          }
+          as_.Por(left, right);
+          if (!args.q) MaskLow64(left);
+          StoreVReg(args.rd, left);
+          return;
+        }
         Register a = AllocTempReg();
         Register sh = AllocTempReg();
         if (a == Assembler::no_register || sh == Assembler::no_register) {

@@ -27,11 +27,29 @@
 
 namespace berberis {
 
+// Each translator thread caches a bounded set of leaf recipes by value.
+struct Arm64LeafRecipe {
+  static constexpr unsigned kMax = 8;
+  GuestAddr pc{};
+  uintptr_t slot{};
+  uint32_t expected{};
+  unsigned count{};
+  uint32_t words[kMax]{};
+};
+Arm64LeafRecipe CaptureArm64Leaf(GuestAddr pc, GuestAddr end);
+void RememberArm64Leaf(Arm64LeafRecipe recipe, uintptr_t slot, uint32_t host_entry);
+
 struct LiteTranslateParams {
   GuestAddr end_pc = GetGuestAddrRangeEnd();
   bool allow_dispatch = true;
   bool enable_reg_mapping = true;
   bool enable_self_profiling = false;
+  // Let a branch back to the region's start loop inside the region, with a
+  // pending-signals check per iteration, instead of exiting through dispatch.
+  // Translation takes extra passes, so only regions known to be hot and
+  // staying in the lite tier set it. Ignored with enable_self_profiling: the
+  // hotness counter at the region start must count every iteration.
+  bool allow_in_region_loops = false;
   uint32_t* counter_location = nullptr;
   uint32_t counter_threshold = config::kGearSwitchThreshold;
   HostCode counter_threshold_callback =
@@ -41,6 +59,10 @@ struct LiteTranslateParams {
 std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
                                                    MachineCode* machine_code,
                                                    LiteTranslateParams params);
+
+// Snapshot points to the words covering [pc, params.end_pc).
+bool TranslateLiteSnapshot(GuestAddr pc, const uint32_t* snapshot, MachineCode* code,
+                           LiteTranslateParams params);
 
 }  // namespace berberis
 

@@ -17,6 +17,7 @@
 #include "lite_translator.h"
 
 #include <cstddef>
+#include <optional>
 
 #include "berberis/base/checks.h"
 #include "berberis/base/macros.h"
@@ -27,6 +28,176 @@ namespace berberis {
 
 using Register = LiteTranslator::Register;
 using Condition = LiteTranslator::Condition;
+
+namespace {
+
+// A homogeneous straight-line run has no guest memory access, control
+// transfer, FPCR change, interpreter exit or post-store NaN fixup.
+enum class RunOp : uint8_t { kAdd, kSub, kMul, kMadd, kMsub, kNmadd, kNmsub };
+enum class RunShape : uint8_t { kS, kD, k2S, k4S, k2D };
+
+struct FpOp {
+  RunOp op;
+  RunShape shape;
+  uint8_t rd, rn, rm, ra;
+};
+
+bool DecodeFpOp(uint32_t w, FpOp& op) {
+  op.rd = w & 31;
+  op.rn = (w >> 5) & 31;
+  op.rm = (w >> 16) & 31;
+  op.ra = op.rn;
+  const bool wide = w & (1u << 22);
+  if ((w & 0xff000000u) == 0x1e000000u) {
+    op.shape = wide ? RunShape::kD : RunShape::kS;
+    switch (w & 0xffa0fc00u) {
+      case 0x1e200800u: op.op = RunOp::kMul; return true;
+      case 0x1e202800u: op.op = RunOp::kAdd; return true;
+      case 0x1e203800u: op.op = RunOp::kSub; return true;
+      default: return false;
+    }
+  }
+  if ((w & 0xff800000u) == 0x1f000000u) {
+    if (!host_platform::kHasFMA) return false;
+    op.shape = wide ? RunShape::kD : RunShape::kS;
+    op.ra = (w >> 10) & 31;
+    constexpr RunOp kFused[] = {RunOp::kMadd, RunOp::kMsub, RunOp::kNmadd, RunOp::kNmsub};
+    op.op = kFused[((w >> 20) & 2) | ((w >> 15) & 1)];
+    return true;
+  }
+  const bool q = w & (1u << 30);
+  if (wide && !q) return false;
+  op.shape = wide ? RunShape::k2D : q ? RunShape::k4S : RunShape::k2S;
+  switch (w & 0xbfa0fc00u) {
+    case 0x0e20d400u: op.op = RunOp::kAdd; return true;
+    case 0x0ea0d400u: op.op = RunOp::kSub; return true;
+    case 0x2e20dc00u: op.op = RunOp::kMul; return true;
+    case 0x0e20cc00u:
+    case 0x0ea0cc00u:
+      if (!host_platform::kHasFMA) return false;
+      op.op = (w & (1u << 23)) ? RunOp::kMsub : RunOp::kMadd;
+      op.ra = op.rd;
+      return true;
+    default: return false;
+  }
+}
+
+}  // namespace
+
+unsigned LiteTranslator::TryFpRun(uint32_t first) {
+  // Use only the captured words. Neither a translation limit nor a 4 KiB
+  // page boundary may be crossed, even when just looking ahead.
+  FpOp ops[16];
+  unsigned count = 0;
+  uint32_t used = 0;
+  bool reuse = false;
+  for (; count < std::size(ops); ++count) {
+    const unsigned offset = 4 * count;
+    if (offset + 4 > params_.end_pc - pc_ || (pc_ & 4095) + offset > 4092) break;
+    const uint32_t word = offset ? *InstructionAt(pc_ + offset) : first;
+    auto& op = ops[count];
+    if (!DecodeFpOp(word, op) || (count && op.shape != ops[0].shape)) break;
+    const uint32_t read = (1u << op.rn) | (1u << op.rm) | (1u << op.ra);
+    const uint32_t added = read | (1u << op.rd);
+    // Leave one XMM available for destructive aliases of the second
+    // operand or of a multiply input. The run owns the temporary pool.
+    if (std::popcount(used | added) >= 16) break;
+    reuse |= (used & added) != 0;
+    used |= added;
+  }
+  if (count < 2 || !reuse) return 0;
+
+  // No guest FP values survive in host registers past this run. Scalar
+  // inputs start with zeroed upper lanes. All outputs have the same shape.
+  std::optional<SimdRegister> regs[32];
+  std::optional<SimdRegister> scratch;
+  const auto shape = ops[0].shape;
+  auto input = [&](unsigned v) {
+    if (!regs[v]) {
+      regs[v] = AllocTempSimdReg();
+      if (shape == RunShape::kS) {
+        as_.Movss(*regs[v], {.base = as_.rbp, .disp = VRegOffset(v)});
+      } else if (shape == RunShape::kD) {
+        as_.Movsd(*regs[v], {.base = as_.rbp, .disp = VRegOffset(v)});
+      } else {
+        LoadVReg(*regs[v], v);
+      }
+    }
+    return *regs[v];
+  };
+  uint32_t dirty = 0;
+  for (unsigned i = 0; i < count; ++i) {
+    const auto& op = ops[i];
+    const bool fma = op.op >= RunOp::kMadd;
+    const auto a = input(op.ra);
+    const auto n = input(op.rn);
+    const auto m = input(op.rm);
+    if (!success()) return count;
+    if (op.rd != op.ra) {
+      if (op.rd == op.rm || (fma && op.rd == op.rn)) {
+        if (!scratch) scratch = AllocTempSimdReg();
+        std::swap(regs[op.rd], scratch);
+      } else if (!regs[op.rd]) {
+        regs[op.rd] = AllocTempSimdReg();
+      }
+      if (!success()) return count;
+      as_.Movdqa(*regs[op.rd], a);
+    }
+    const auto d = *regs[op.rd];
+    // Retain operand order, rounding, signed zeros and FP exception
+    // behavior of the regular lowerings. Never turn MUL + ADD into FMA.
+    if (fma) {
+      if (shape == RunShape::kS) {
+        switch (op.op) {
+          case RunOp::kMadd: as_.Vfmadd231ss(d, n, m); break;
+          case RunOp::kMsub: as_.Vfnmadd231ss(d, n, m); break;
+          case RunOp::kNmadd: as_.Vfnmsub231ss(d, n, m); break;
+          case RunOp::kNmsub: as_.Vfmsub231ss(d, n, m); break;
+          default: break;
+        }
+      } else if (shape == RunShape::kD) {
+        switch (op.op) {
+          case RunOp::kMadd: as_.Vfmadd231sd(d, n, m); break;
+          case RunOp::kMsub: as_.Vfnmadd231sd(d, n, m); break;
+          case RunOp::kNmadd: as_.Vfnmsub231sd(d, n, m); break;
+          case RunOp::kNmsub: as_.Vfmsub231sd(d, n, m); break;
+          default: break;
+        }
+      } else if (shape == RunShape::k2D) {
+        if (op.op == RunOp::kMadd) as_.Vfmadd231pd(d, n, m);
+        else as_.Vfnmadd231pd(d, n, m);
+      } else {
+        if (op.op == RunOp::kMadd) as_.Vfmadd231ps(d, n, m);
+        else as_.Vfnmadd231ps(d, n, m);
+      }
+    } else if (shape == RunShape::kS) {
+      if (op.op == RunOp::kAdd) as_.Addss(d, m);
+      else if (op.op == RunOp::kSub) as_.Subss(d, m);
+      else as_.Mulss(d, m);
+    } else if (shape == RunShape::kD) {
+      if (op.op == RunOp::kAdd) as_.Addsd(d, m);
+      else if (op.op == RunOp::kSub) as_.Subsd(d, m);
+      else as_.Mulsd(d, m);
+    } else if (shape == RunShape::k2D) {
+      if (op.op == RunOp::kAdd) as_.Addpd(d, m);
+      else if (op.op == RunOp::kSub) as_.Subpd(d, m);
+      else as_.Mulpd(d, m);
+    } else {
+      if (op.op == RunOp::kAdd) as_.Addps(d, m);
+      else if (op.op == RunOp::kSub) as_.Subps(d, m);
+      else as_.Mulps(d, m);
+    }
+    if (shape == RunShape::k2S) MaskLow64(d);
+    dirty |= 1u << op.rd;
+  }
+  while (dirty) {
+    const unsigned v = std::countr_zero(dirty);
+    StoreVReg(v, *regs[v]);
+    dirty &= dirty - 1;
+  }
+  last_fp_.next_pc = ~GuestAddr{0};
+  return count;
+}
 
 //
 // Region exit methods.
@@ -53,10 +224,11 @@ using Condition = LiteTranslator::Condition;
 //
 // (ARM ARM C5.2.8 / Intel SDM 11.6.6.)
 //
-// The translated code below uses rax/rcx/rdx as scratches (caller-saved at the
+// The translated code below uses rsi/rcx/rdx as scratches (caller-saved at the
 // region boundary) and a 4-byte slot at [rsp] inside the JIT region's
 // kFrameSizeAtTranslatedCode-byte frame (already reserved by
-// berberis_RunGeneratedCode).
+// berberis_RunGeneratedCode). All callers have already saved dirty guest
+// mappings. Leave RAX intact for the next PC on indirect exits.
 void LiteTranslator::EmitMxcsrToFpsrMirror() {
   // skip mirror entirely if no SIMD/FP op was emitted in
   // the region: MXCSR cannot have been dirtied by this region, so the mirror
@@ -72,22 +244,20 @@ void LiteTranslator::EmitMxcsrToFpsrMirror() {
   }
   // stmxcsr [rsp]
   as_.Stmxcsr({.base = as_.rsp, .disp = 0});
-  // eax = MXCSR & 0x3F  (isolate exception bits 0-5)
-  as_.Movzxbl(as_.rax, {.base = as_.rsp, .disp = 0});
-  as_.Andl(as_.rax, int32_t{0x3F});
+  // Read the full 32 bits just stored. Each consumer masks off control bits.
+  as_.Movl(as_.rsi, {.base = as_.rsp, .disp = 0});
   // edx = IE (bit 0 -> IOC bit 0)
-  as_.Movl(as_.rdx, as_.rax);
+  as_.Movl(as_.rdx, as_.rsi);
   as_.Andl(as_.rdx, int32_t{0x01});
-  // ecx = (eax >> 1) & 0x1E  -- {ZE,OE,UE,PE} bits 2..5 -> {DZC,OFC,UFC,IXC} bits 1..4
-  as_.Movl(as_.rcx, as_.rax);
+  // ecx = (esi >> 1) & 0x1E  -- {ZE,OE,UE,PE} bits 2..5 -> {DZC,OFC,UFC,IXC} bits 1..4
+  as_.Movl(as_.rcx, as_.rsi);
   as_.Shrl(as_.rcx, int8_t{1});
   as_.Andl(as_.rcx, int32_t{0x1E});
   as_.Orl(as_.rdx, as_.rcx);
-  // ecx = (eax << 6) & 0x80  -- DE bit 1 -> IDC bit 7
-  as_.Movl(as_.rcx, as_.rax);
-  as_.Shll(as_.rcx, int8_t{6});
-  as_.Andl(as_.rcx, int32_t{0x80});
-  as_.Orl(as_.rdx, as_.rcx);
+  // Move DE to IDC in place. Mask before shifting to use an 8-bit immediate.
+  as_.Andl(as_.rsi, int32_t{0x02});
+  as_.Shll(as_.rsi, int8_t{6});
+  as_.Orl(as_.rdx, as_.rsi);
   // or [rbp + offsetof(cpu.emulated_fpsr)], edx
   int32_t fpsr_off = offsetof(ThreadState, cpu.emulated_fpsr);
   as_.Orl({.base = as_.rbp, .disp = fpsr_off}, as_.rdx);
@@ -121,6 +291,138 @@ void LiteTranslator::Svc(uint16_t imm) {
   EmitSyscall(&as_, GetInsnAddr());
 }
 
+void LiteTranslator::EmitRecoveryExits() {
+  // Each stub runs on its originating edge, so it may use the capture-time state:
+  // the mappings it stores never change once made, and the MXCSR mirror is
+  // gated on the FP work done before the faulting access.
+  bool fp_dirty = fp_dirty_;
+  for (size_t index = 0; index < recovery_exits_.size(); ++index) {
+    const auto& exit = recovery_exits_[index];
+    as_.Bind(exit.label);
+    // One guest access can have multiple host fault sites (notably LDP
+    // and STP). Keep every fault PC, but emit one identical exit body.
+    if (!exit.interpret && !exit.regular_dispatch && !exit.pack_cmp &&
+        index + 1 < recovery_exits_.size()) {
+      const auto& next = recovery_exits_[index + 1];
+      if (exit.pc == next.pc && exit.modified == next.modified && exit.fp_dirty == next.fp_dirty &&
+          !next.interpret && !next.regular_dispatch && !next.pack_cmp) {
+        continue;
+      }
+    }
+    if (latch_emitted_ && latch_.loads && !exit.interpret && exit.pc < latch_.pc &&
+        exit.pc >= loop_pc_ && !exit.regular_dispatch) {
+      // Only the initial loads of the loop may fault here. On the first iteration the
+      // incoming NZCV still lives in ThreadState, otherwise rebuild it.
+      auto* orig = as_.MakeLabel();
+      if (ReuseLoopTbiCount()) {
+        as_.Cmpl(as_.rax, kLoopTbiBits);
+      } else {
+        as_.Testl(as_.rax, as_.rax);
+      }
+      as_.Jcc(Condition::kEqual, *orig);
+      RebuildLoopFlags();
+      as_.Bind(orig);
+    }
+    // No instructions between this edge's CMP and Jcc can alter its
+    // flags. Save NZCV before spilling guest registers or mirroring FP.
+    if (exit.pack_cmp) EmitStoreArmNZCV(/*is_sub=*/true);
+    StoreMappedRegs(exit.modified);
+    fp_dirty_ = exit.fp_dirty;
+    EmitMxcsrToFpsrMirror();
+    if (exit.regular_dispatch) {
+      EmitDirectDispatch(&as_, exit.pc, /*check_pending_signals=*/true);
+    } else if (exit.interpret) {
+      EmitInterpretInsn(&as_, exit.pc);
+    } else {
+      as_.Movq(as_.rax, exit.pc);
+      EmitExitGeneratedCode(&as_, as_.rax);
+    }
+  }
+  fp_dirty_ = fp_dirty;
+  recovery_exits_.clear();
+  for (const auto& fix : nan_sign_fixes_) {
+    as_.Bind(fix.label);
+    const int32_t v = VRegOffset(fix.v);
+    // t1 = lanes equal to x86's default NaN (FP32 0xFFC00000, FP64 0xFFF8000000000000).
+    as_.Pcmpeqd(fix.t1, fix.t1);
+    if (fix.is_double) {
+      as_.Psllq(fix.t1, int8_t{51});
+      as_.Pcmpeqd(fix.t1, {.base = as_.rbp, .disp = v});
+      as_.Pshufd(fix.t2, fix.t1, static_cast<int8_t>(0b10'11'00'01));  // both dwords of a lane must match
+      as_.Pand(fix.t1, fix.t2);
+      as_.Psllq(fix.t1, int8_t{63});
+    } else {
+      as_.Pslld(fix.t1, int8_t{22});
+      as_.Pcmpeqd(fix.t1, {.base = as_.rbp, .disp = v});
+      as_.Pslld(fix.t1, int8_t{31});
+    }
+    as_.Pandn(fix.t1, {.base = as_.rbp, .disp = v});  // their sign cleared: Arm's default NaN
+    as_.Movdqu({.base = as_.rbp, .disp = v}, fix.t1);
+    as_.Jmp(*fix.resume);
+  }
+  nan_sign_fixes_.clear();
+
+  // Smaller hot paths can move every subsequent entry in the code pool.
+  // Keep the old allocation size, with the removed bytes beyond all
+  // terminating dispatches, recovery stubs and NaN fixup jumps.
+  for (uint32_t i = 0; i < elided_address_bytes_; ++i) {
+    as_.Nop();
+  }
+  elided_address_bytes_ = 0;
+}
+
+void LiteTranslator::FpNaNGuardSources(std::initializer_list<uint8_t> srcs,
+                                       bool is_double,
+                                       int lanes) {
+  SimdRegister any = AllocTempSimdReg();
+  SimdRegister x = AllocTempSimdReg();
+  Register mask = AllocTempReg();
+  if (!success()) return;
+  bool first = true;
+  for (uint8_t src : srcs) {
+    SimdRegister dst = first ? any : x;
+    LoadVReg(dst, src);
+    if (is_double) {
+      as_.Cmpunordpd(dst, dst);
+    } else {
+      as_.Cmpunordps(dst, dst);
+    }
+    if (!first) as_.Por(any, x);
+    first = false;
+  }
+  if (is_double) {
+    as_.Movmskpd(mask, any);
+  } else {
+    as_.Movmskps(mask, any);
+  }
+  as_.Testl(mask, (1 << lanes) - 1);
+  Assembler::Label* exit = as_.MakeLabel();
+  as_.Jcc(Assembler::Condition::kNotZero, *exit);
+  recovery_exits_.push_back(
+      {exit, GetInsnAddr(), ModifiedMappedRegs(), fp_dirty_, /*interpret=*/true});
+}
+
+void LiteTranslator::FpNaNGuardResult(uint8_t rd, bool is_double) {
+  SimdRegister x = AllocTempSimdReg();
+  SimdRegister t2 = AllocTempSimdReg();  // for the stub only
+  Register mask = AllocTempReg();
+  if (!success()) return;
+  LoadVReg(x, rd);
+  if (is_double) {
+    as_.Cmpunordpd(x, x);
+    as_.Movmskpd(mask, x);
+  } else {
+    as_.Cmpunordps(x, x);
+    as_.Movmskps(mask, x);
+  }
+  as_.Testl(mask, mask);
+  Assembler::Label* fix = as_.MakeLabel();
+  Assembler::Label* resume = as_.MakeLabel();
+  as_.Jcc(Assembler::Condition::kNotZero, *fix);
+  as_.Bind(resume);
+  nan_sign_fixes_.push_back({fix, resume, x, t2, rd, is_double});
+}
+
 void LiteTranslator::ExitRegion(GuestAddr target) {
   StoreMappedRegs();
   EmitMxcsrToFpsrMirror();
@@ -132,29 +434,230 @@ void LiteTranslator::ExitRegion(GuestAddr target) {
   }
 }
 
-void LiteTranslator::ExitRegionIndirect(Register target) {
-  StoreMappedRegs();
-  // skip the mirror-spill scaffolding entirely when no
-  // FP/SIMD work happened in this region (see EmitMxcsrToFpsrMirror comment).
-  if (!fp_dirty_) {
-    // Move target to rax directly; no spill needed.
-    if (target != as_.rax) {
-      as_.Movq(as_.rax, target);
-    }
-  } else {
-    // Spill target across the mirror because EmitMxcsrToFpsrMirror clobbers
-    // rax/rcx/rdx, and target may live in rcx or rdx (both in the allocator
-    // pool). Allocate an extra 16-byte slot below rsp: lower 4 bytes for the
-    // mirror's stmxcsr scratch (referenced via [rsp+0]), upper 8 bytes for
-    // the spilled target. Restore rax with target's value, then restore rsp.
-    as_.Subq(as_.rsp, int32_t{16});
-    as_.Movq({.base = as_.rsp, .disp = 8}, target);
-    EmitMxcsrToFpsrMirror();
-    as_.Movq(as_.rax, {.base = as_.rsp, .disp = 8});
-    as_.Addq(as_.rsp, int32_t{16});
+// Save the final subtraction only on an observable exit. A taken loop
+// keeps a first-iteration bit in EAX, outside the mapped register pool.
+// The short prefix may load only before changing the latch inputs. Loads
+// may still fault, so their normal recovery stubs restore the prior flags.
+void LiteTranslator::CheckLatch(GuestAddr end) {
+  if (!params_.allow_dispatch || !params_.enable_reg_mapping || fp_dirty_ || end <= pc_ ||
+      end > params_.end_pc || end - pc_ < 12 || end - pc_ > 64 || (pc_ & 4095) + (end - pc_) > 4096)
+    return;
+  const auto* w = InstructionAt(pc_);
+  const unsigned last = static_cast<unsigned>((end - pc_) / 4) - 1;
+  const uint32_t jump = w[last];
+  if ((jump & 0xff000010u) != 0x54000000u || ((jump >> 5) & 0x7ffff) != 0x80000 - last) return;
+  LoopFlags plan;
+  const auto mapped = [this](unsigned reg) { return reg < 31 && gp_maintainer_.IsMapped(reg); };
+  plan.cond = jump & 15;
+  unsigned index = last - 1;
+  // An ADD Xp, Xp, #imm between the subtraction and the branch.
+  if ((w[index] & 0xff800000) == 0x91000000 && index > 1) {
+    plan.ptr = w[index] & 31;
+    if (!mapped(plan.ptr) || ((w[index] >> 5) & 31) != plan.ptr) return;
+    plan.stride = ((w[index] >> 10) & 4095) << ((w[index] >> 22 & 1) * 12);
+    --index;
   }
+  const uint32_t op = w[index];
+  plan.lhs = (op >> 5) & 31;
+  plan.wide = op >> 31;
+  plan.pc = pc_ + index * 4;
+  plan.count = last + 1 - index;
+  if ((op & 0x7fe0fc1f) == 0x6b00001f && plan.count == 2) {
+    plan.compare = true;
+    plan.rhs = (op >> 16) & 31;
+    if (!mapped(plan.rhs) || plan.cond >= 14) return;
+  } else if ((op & 0x7f800000) == 0x71000000 && (op & 31) == plan.lhs) {
+    if ((plan.count == 3 && plan.ptr == plan.lhs) || plan.cond > 1) return;
+    plan.delta = ((op >> 10) & 4095) << ((op >> 22 & 1) * 12);
+  } else {
+    return;
+  }
+  if (!mapped(plan.lhs)) return;
+
+  // Only ordinary loads, unshifted arithmetic and forward CMP guards.
+  // Nothing here reads the old flags or forwards EAX into a
+  // faulting access. A taken compare exit publishes its own NZCV.
+  bool can_load = true;
+  for (unsigned i = 0; i < index; ++i) {
+    const uint32_t v = w[i];
+    const unsigned rd = v & 31, rn = (v >> 5) & 31;
+    // A loop after a prefix cannot spend more permanent registers.
+    if (pc_ != start_pc_ && (!mapped(rn) || (rd != 31 && !mapped(rd)) ||
+                             ((v & 0x1e000000u) == 0x0a000000u && !mapped((v >> 16) & 31))))
+      return;
+    if (can_load && ((v & 0xbfc00000u) == 0xb9400000u || (v & 0xbfe00c00u) == 0xb8400000u)) {
+      if (rn == 31 || rd == 31 || rd == plan.lhs || (plan.compare && rd == plan.rhs)) return;
+      plan.loads = true;
+      continue;
+    }
+    can_load = false;
+    // ADD/SUB without S or an unshifted AND/ORR/EOR. None can
+    // fault or consume the previous iteration's NZCV.
+    if (((v & 0x3f800000u) == 0x11000000u || (v & 0x3fe0fc00u) == 0x0b000000u ||
+         ((v & 0x1fe0fc00u) == 0x0a000000u && ((v >> 29) & 3) != 3)) &&
+        rd != 31 && rn != 31)
+      continue;
+    // CMP with a strictly forward conditional branch. A taken
+    // edge materializes that CMP, never the loop's previous flags.
+    if ((v & 0x7fe0fc1fu) == 0x6b00001fu && rn != 31 && ((v >> 16) & 31) != 31 && i + 1 < index) {
+      const uint32_t br = w[++i];
+      if ((br & 0xff800010u) == 0x54000000u && (br & 15) < 14 && (br & 0x7fffe0u)) continue;
+    }
+    return;
+  }
+  latch_ = plan;
+}
+
+void LiteTranslator::RebuildLoopFlags() {
+  const auto a = gp_maintainer_.GetMapped(latch_.lhs);
+  if (latch_.compare) {
+    const auto b = gp_maintainer_.GetMapped(latch_.rhs);
+    if (latch_.wide)
+      as_.Cmpq(a, b);
+    else
+      as_.Cmpl(a, b);
+  } else {
+    // Recreate the pre-subtraction value modulo the guest width, then
+    // subtract again in a scratch register to recover C and V as well.
+    as_.Leaq(as_.rax, {.base = a, .disp = latch_.delta});
+    if (latch_.wide)
+      as_.Subq(as_.rax, latch_.delta);
+    else
+      as_.Subl(as_.rax, latch_.delta);
+  }
+  EmitStoreArmNZCV(/*is_sub=*/true);
+}
+
+bool LiteTranslator::TryLoopLatch() {
+  if (!latch_.count || latch_.pc != pc_ || mapped_after_loop_head_) return false;
+  const auto a = gp_maintainer_.GetMapped(latch_.lhs);
+  if (latch_.compare) {
+    const auto b = gp_maintainer_.GetMapped(latch_.rhs);
+    if (latch_.wide)
+      as_.Cmpq(a, b);
+    else
+      as_.Cmpl(a, b);
+  } else {
+    // CheckLatch proved the stride and counter use distinct mappings.
+    // Group the subtract with Jcc. No guest memory or polling in between.
+    if (latch_.count == 3) {
+      const auto ptr = gp_maintainer_.GetMapped(latch_.ptr);
+      as_.Leaq(ptr, {.base = ptr, .disp = latch_.stride});
+      gp_maintainer_.NoticeModified(latch_.ptr);
+    }
+    if (latch_.wide)
+      as_.Subq(a, latch_.delta);
+    else
+      as_.Subl(a, latch_.delta);
+    gp_maintainer_.NoticeModified(latch_.lhs);
+  }
+  // Use live EFLAGS on fall-through. Poll on every taken edge,
+  // including when a step of zero makes the loop unbounded.
+  auto* done = as_.MakeLabel();
+  as_.Jcc(kSubConditions[latch_.cond ^ 1], *done);
+  if (latch_.loads) {
+    as_.Movl(as_.rax, ReuseLoopTbiCount() ? (kLoopBackEdge | kLoopTbiBits) : 1);
+  }
+  as_.Cmpb({.base = Assembler::rbp, .disp = offsetof(ThreadState, pending_signals_status)},
+           kPendingSignalsPresent);
+  as_.Jcc(Condition::kNotEqual, *loop_head_);
+  RebuildLoopFlags();
+  ExitGeneratedCode(loop_pc_);
+  as_.Bind(done);
+  if (!latch_.compare && latch_.cond == 1) {
+    // Falling through B.NE means SUBS produced zero. Equal operands
+    // imply Z and C, with neither a negative result nor signed overflow.
+    as_.Movw({.base = Assembler::rbp, .disp = offsetof(ThreadState, cpu.flags)},
+             int16_t{CPUState::kFlagZero | CPUState::kFlagCarry});
+  } else {
+    EmitStoreArmNZCV(/*is_sub=*/true);
+  }
+  latch_emitted_ = true;
+  IncrementInsnAddr(4 * latch_.count);
+  return true;
+}
+
+bool LiteTranslator::EmitLoopHead(const LoopEntryState& state) {
+  CHECK(loop_head_ == nullptr);
+  const bool inner = pc_ != start_pc_;
+  if (inner) {
+    // No reload at an interior entry. Everything the body maps must
+    // already be live, and the entire body must satisfy CheckLatch.
+    if (state.mapped != CaptureLoopEntryState().mapped) return false;
+    CheckLatch(state.end_pc);
+    if (!latch_.count) return false;
+  }
+  for (unsigned i = 0; i < kNumGuestRegs; i++) {
+    if (!state.mapped[i]) {
+      continue;
+    }
+    // Keep the prefix's live values. ThreadState may not have them yet.
+    if (inner) {
+      if (state.modified[i]) gp_maintainer_.NoticeModified(i);
+      continue;
+    }
+    // The first pass held all these mappings at once, at its end, with no
+    // temps live, so the pool fits them here too.
+    auto [mapped_reg, is_new_mapping] = GetMappedRegisterOrMap(i);
+    CHECK(success());
+    CHECK(is_new_mapping);
+    int32_t offset = offsetof(ThreadState, cpu.x[0]) + i * 8;
+    as_.Movq(mapped_reg, {.base = Assembler::rbp, .disp = offset});
+    if (state.modified[i]) {
+      gp_maintainer_.NoticeModified(i);
+    }
+  }
+  // No scratch, host flags or vectors from the prefix can reach
+  // the loop head on subsequent iterations.
+  clean_address_ = {};
+  packed_flags_for_ = ~GuestAddr{0};
+  last_fp_.reg = no_simd_register;
+  loop_pc_ = state.head_pc;
+  fp_dirty_ = state.fp_dirty;
+  if (!inner) CheckLatch(state.end_pc);
+  if (ReuseLoopTbiCount()) {
+    as_.Movl(as_.rax, kLoopTbiBits);
+  } else if (latch_.loads) {
+    as_.Xorl(as_.rax, as_.rax);
+  }
+  loop_head_ = as_.MakeLabel();
+  as_.Bind(loop_head_);
+  return true;
+}
+
+void LiteTranslator::ExitRegionOrLoop(GuestAddr target) {
+  if (params_.allow_in_region_loops && target > start_pc_ && target < pc_ &&
+      pc_ - start_pc_ < 20 * sizeof(uint32_t) && pc_ - target < 16 * sizeof(uint32_t) &&
+      (pc_ >> 12) == (start_pc_ >> 12) && !fp_dirty_ &&
+      params_.enable_reg_mapping && params_.allow_dispatch) {
+    // The first pass only proposes this head. Only TryLoopLatch can
+    // link an interior edge; other branches retain the ordinary exit.
+    saw_local_back_edge_ = true;
+    loop_pc_ = target;
+  }
+  if (params_.allow_in_region_loops && target == start_pc_) {
+    saw_local_back_edge_ = true;
+    if (!loop_head_) loop_pc_ = start_pc_;
+    if (loop_head_ != nullptr && loop_pc_ == target && !mapped_after_loop_head_) {
+      // Same check as the dispatch's (EmitDirectDispatch): with a signal
+      // pending, fall through to the region exit, which returns to the
+      // dispatcher to handle it.
+      const int32_t offset = offsetof(ThreadState, pending_signals_status);
+      as_.Cmpb({.base = Assembler::rbp, .disp = offset}, kPendingSignalsPresent);
+      as_.Jcc(Condition::kNotEqual, *loop_head_);
+    }
+  }
+  ExitRegion(target);
+}
+
+void LiteTranslator::ExitRegionIndirect(Register target, bool long_return) {
+  StoreMappedRegs();
+  // All mappings are committed. Preserve the target before the mirror
+  // reuses RSI, RCX and RDX, any of which can hold it.
+  if (target != as_.rax) as_.Movq(as_.rax, target);
+  EmitMxcsrToFpsrMirror();
   if (params_.allow_dispatch) {
-    EmitIndirectDispatch(&as_, as_.rax);
+    EmitIndirectDispatch(&as_, as_.rax, long_return);
   } else {
     EmitExitGeneratedCode(&as_, as_.rax);
   }
@@ -173,9 +676,16 @@ void LiteTranslator::ExitRegionIndirect(Register target) {
 void LiteTranslator::BranchCond(Decoder::Condition cond, int32_t offset) {
   Assembler::Label* cont = as_.MakeLabel();
 
-  // Jump over the branch-taken path (to cont) when the condition is not
-  // satisfied. EmitJumpIfCondNotMet tests cpu.flags in memory directly.
-  EmitJumpIfCondNotMet(cond, *cont);
+  // Avoid an immediate store-to-load round trip for single-bit conditions.
+  // The guest flags are still stored, including on the not-taken path.
+  const unsigned code = static_cast<unsigned>(cond);
+  // Keep backward branch layout unchanged for indirect-call loops.
+  if (offset > 0 && packed_flags_for_ == pc_ && code < 8) {
+    as_.Testl(as_.rax, kConditionBits[code >> 1]);
+    as_.Jcc((code & 1) ? Condition::kNotEqual : Condition::kEqual, *cont);
+  } else {
+    EmitJumpIfCondNotMet(cond, *cont);
+  }
 
   // forward branch extension with back-edge detection
   GuestAddr target = GetInsnAddr() + offset;
@@ -183,8 +693,8 @@ void LiteTranslator::BranchCond(Decoder::Condition cond, int32_t offset) {
     // Backward branch (or self-loop): end region to prevent infinite loops.
     is_region_end_reached_ = true;
   }
-  // Taken path: always exit to branch target.
-  ExitRegion(target);
+  // Taken path: exit to the branch target, or loop to the region start.
+  ExitRegionOrLoop(target);
   // Fall-through: continue translating if forward branch (is_region_end_reached_ not set).
   as_.Bind(cont);
 }

@@ -34,6 +34,14 @@ inline constexpr bool kIsX86_64 = false;
 inline constexpr bool kIsX86 = (kIsX86_32 || kIsX86_64);
 
 #if defined(__i386__) || defined(__x86_64__)
+// Keep the existing externally visible platform descriptor unchanged.
+struct VectorCapabilities {
+  bool dword_shifts;
+  bool dword_clz;
+  bool byte_popcount;
+};
+extern const VectorCapabilities kVectorCapabilities __attribute__((visibility("hidden")));
+
 extern const struct PlatformCapabilities {
   bool kIsAuthenticAMD;
   bool kHasAES;

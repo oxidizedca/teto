@@ -23,16 +23,23 @@
 #include "berberis/base/checks.h"
 #include "berberis/base/tracing.h"
 #include "berberis/guest_os_primitives/guest_signal.h"
+#include "berberis/guest_os_primitives/anon_pool.h"
+#include "berberis/guest_os_primitives/guest_map_shadow.h"
+#include "berberis/runtime_primitives/hot_profile.h"
 #include "berberis/guest_os_primitives/guest_thread.h"
 #include "berberis/guest_os_primitives/guest_thread_manager.h"  // ResetCurrentGuestThreadAfterFork
 #include "berberis/guest_os_primitives/scoped_pending_signals.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state_opaque.h"
 #include "berberis/runtime/execute_guest.h"
+#include "berberis/runtime_primitives/compiler_fork.h"
+#include "berberis/runtime_primitives/jit_retire.h"
+#include "berberis/runtime_primitives/translation_cache.h"
 #include "berberis/runtime_primitives/runtime_library.h"
 
 #include "guest_signal_action.h"
 #include "guest_thread_manager_impl.h"
+#include "guest_thread_map.h"
 #include "scoped_signal_blocker.h"
 
 namespace berberis {
@@ -130,7 +137,27 @@ pid_t CloneGuestThread(GuestThread* thread,
     // The child gets a copy of guest thread object.
     // ATTENTION: Do not set new tls for the host - tls might be incompatible.
     // TODO(b/280551726): Consider forcing new host tls to 0.
-    long pid = CloneSyscall(flags & ~CLONE_SETTLS, 0, parent_tid, 0, child_tid);
+    ScopedPendingSignalsEnabler pending_signals(thread);
+    long pid;
+    {
+      hot_profile::Stop();
+      ScopedCompilerPause pause_compiler;
+      // Do not re-enter the guest registry until the fork locks are released.
+      ScopedSignalBlocker block;
+      // A raw clone does not run pthread_atfork callbacks.
+      std::lock_guard<std::mutex> mappings(GuestMapShadow::MappingMutex());
+      TranslationCache::GetInstance()->PrepareFork();
+      anon_pool::ForkPrepare();
+      jit_retire::PrepareFork();
+      auto* threads = GuestThreadMap::GetInstance();
+      threads->LockForClone();
+      pid = CloneSyscall(flags & ~CLONE_SETTLS, 0, parent_tid, 0, child_tid);
+      threads->UnlockAfterClone();
+      jit_retire::FinishFork();
+      // CLONE_FILES can be requested without sharing the address space.
+      anon_pool::reservations::AfterFork(pid == 0, (flags & CLONE_FILES) != 0);
+      TranslationCache::GetInstance()->FinishFork(pid == 0);
+    }
     if (pid == 0) {
       // Child, reset thread table.
       ResetCurrentGuestThreadAfterFork(thread);

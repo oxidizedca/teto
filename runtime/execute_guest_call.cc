@@ -18,6 +18,11 @@
 
 #include <csetjmp>
 
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+#include "berberis/guest_state/arm64_fp_control.h"
+#include "berberis/guest_state/guest_state.h"
+#endif
+
 #include "berberis/base/checks.h"
 #include "berberis/base/tracing.h"
 #include "berberis/guest_os_primitives/guest_thread.h"
@@ -32,12 +37,29 @@ void ExecuteGuestCall(ThreadState* state) {
   GuestCallExecution guest_call_execution{.parent = thread->guest_call_execution(),
                                           .sp = GetStackRegister(GetCPUState(*state))};
 
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+  // Save before sigsetjmp so a resumed execution still restores its caller.
+  const auto host_fp = arm64_fp::Control::Read();
+#endif
+
   // ATTENTION: don't save/restore signal mask, this is done by guest!
-  sigsetjmp(guest_call_execution.buf, 0);
+  const uint64_t saved_epoch = JitEpoch(thread).load();
+  const bool saved_nested = JitNested(thread).load(std::memory_order_relaxed);
+  if (sigsetjmp(guest_call_execution.buf, 0) != 0) {
+    // Restore the enclosing reader when guest longjmp skips a generated frame.
+    JitEpoch(thread).store(saved_epoch);
+    JitNested(thread).store(saved_nested, std::memory_order_relaxed);
+  }
   // Set current execution for normal flow, or reset it after a longjmp.
   thread->set_guest_call_execution(&guest_call_execution);
 
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+  arm64_fp::Control::Read().Enter(state->cpu.cached_fpcr, true);
+#endif
   ExecuteGuest(state);
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+  host_fp.Leave(state->cpu.emulated_fpsr);
+#endif
 
   thread->set_guest_call_execution(guest_call_execution.parent);
 

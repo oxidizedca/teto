@@ -22,10 +22,10 @@
 //
 // Family: scalar FP data-processing / compare / estimate tables.
 // Methods:
-//   FpDataProc1, FpDataProc2, FpCompare, FpConditionalCompare,
+//   FpDataProc1, EmitArmFpMinMax, FpDataProc2, FpCompare, FpConditionalCompare,
 //   BuildUnsignedEstimateTable, UnsignedEstimateTable
 
-  void FpDataProc1(const Decoder::FpDataProc1Args& args) {
+  void FpDataProc1Lowering(const Decoder::FpDataProc1Args& args) {
     // JIT path for FP one-source ops across FP16/FP32/FP64.
     //
     //   FMOV          : direct copy (no F16C).
@@ -59,6 +59,8 @@
 
     int32_t src_offset = VRegOffset(args.rn);
     int32_t dst_offset = VRegOffset(args.rd);
+    // FMOV, FABS and FNEG copy or patch bits through GP registers.
+    NonRaisingSimdScope non_raising(this, args.opcode <= 0b000010);
 
     if (args.ftype == 0b11) {
       // FP16 (half-precision) ops.
@@ -135,11 +137,11 @@
         Register tmp = AllocTempReg();
         // bits-of-copysign(0.5_fp32, src_fp16): sign of FP16 src shifted to
         // FP32 sign-bit position, OR'd with the FP32 mantissa/exponent bits
-        // of +0.5 (0x3F000000).
+        // of pred(0.5) (0x3EFFFFFF).
         as_.Movzxwl(tmp, {.base = Assembler::rbp, .disp = src_offset});
         as_.Andl(tmp, int32_t{0x00008000});
         as_.Shll(tmp, int8_t{16});
-        as_.Orl(tmp, int32_t{0x3F000000});
+        as_.Orl(tmp, int32_t{0x3EFFFFFF});  // the float below 0.5 (see FRINTA FP32 below)
         as_.Movd(xmm_half, tmp);
         as_.Pxor(xmm_val, xmm_val);
         as_.Pinsrw(xmm_val, {.base = Assembler::rbp, .disp = src_offset},
@@ -320,16 +322,17 @@
         // FP64: high 32 bits hold sign+exp; low 32 of 0.5_fp64 are zero.
         as_.Movl(tmp, {.base = Assembler::rbp, .disp = src_offset + 4});
         as_.Andl(tmp, static_cast<int32_t>(0x80000000));  // sign bit only
-        as_.Orl(tmp, int32_t{0x3FE00000});                 // |= high32(0.5d)
-        as_.Pxor(xmm_half, xmm_half);
-        as_.Pinsrd(xmm_half, tmp, int8_t{1});              // copysign(0.5d, src)
+        as_.Orl(tmp, int32_t{0x3FDFFFFF});                 // |= high32(pred(0.5d))
+        as_.Pcmpeqd(xmm_half, xmm_half);                   // low32(pred(0.5d)) = ~0
+        as_.Pinsrd(xmm_half, tmp, int8_t{1});              // copysign(pred(0.5d), src)
         as_.Addsd(xmm_val, xmm_half);
       } else {
         // FP32: one word holds sign+exp+mantissa.
         as_.Movl(tmp, {.base = Assembler::rbp, .disp = src_offset});
         as_.Andl(tmp, static_cast<int32_t>(0x80000000));  // sign bit only
-        as_.Orl(tmp, int32_t{0x3F000000});                 // |= bits of +0.5
-        as_.Movd(xmm_half, tmp);                           // copysign(0.5, src)
+        // Adding the float just below 0.5 (adding 0.5 itself would round 0.49999997 up to 1).
+        as_.Orl(tmp, int32_t{0x3EFFFFFF});                 // |= bits of pred(0.5)
+        as_.Movd(xmm_half, tmp);                           // copysign(pred(0.5), src)
         as_.Addss(xmm_val, xmm_half);
       }
       as_.Bind(skip_add);
@@ -469,6 +472,82 @@
     }
   }
 
+  // ARM FMAX/FMIN/FMAXNM/FMINNM on every FP32 (or FP64) lane of `xn` and `xm`,
+  // leaving the result in `xn` (`xm` is clobbered). Returns false when a
+  // temporary register is unavailable (success() is then false). Shared by
+  // the vector, scalar and FP16 forms.
+  bool EmitArmFpMinMax(SimdRegister xn,
+                       SimdRegister xm,
+                       bool is_max,
+                       bool is_nm,
+                       bool is_double) {
+    // ARM FMAX/FMAXNM are computed as -FMIN(-a,-b). x86 MAXPS/MINPS return
+    // the SECOND source on a +-0 tie (OR-of-signs), which is correct only
+    // for FMIN (most-negative). Negating inputs+output makes FMAX reuse the
+    // FMIN lowering and get ARM's AND-of-signs (most-positive) for the +-0
+    // tie; because the negation is applied twice, a propagated-NaN's sign
+    // is preserved too. FMIN/FMINNM are already correct, so no negation.
+    SimdRegister sign_mask = no_simd_register;
+    if (is_max) {
+      sign_mask = AllocTempSimdReg();
+      if (sign_mask == no_simd_register) { success_ = false; return false; }
+      as_.Pcmpeqd(sign_mask, sign_mask);
+      if (is_double) as_.Psllq(sign_mask, static_cast<int8_t>(63));
+      else as_.Pslld(sign_mask, static_cast<int8_t>(31));
+      as_.Pxor(xn, sign_mask);
+      as_.Pxor(xm, sign_mask);
+    }
+    auto cmpunord = [&](SimdRegister dst, SimdRegister src) {
+      if (is_double) as_.Cmpunordpd(dst, src); else as_.Cmpunordps(dst, src);
+    };
+    // Always FMIN now (FMAX reaches here with negated operands).
+    auto minmax = [&](SimdRegister dst, SimdRegister src) {
+      if (is_double) as_.Minpd(dst, src); else as_.Minps(dst, src);
+    };
+    if (!is_nm) {
+      // FMAX / FMIN — NaN-propagating: minab|minba|OR.
+      SimdRegister tmp = AllocTempSimdReg();
+      if (!success()) { return false; }
+      as_.Movdqa(tmp, xm);
+      minmax(tmp, xn);
+      minmax(xn, xm);
+      as_.Por(xn, tmp);
+    } else {
+      // FMAXNM / FMINNM — substitute NaN-lanes with the other operand,
+      // then min/max.
+      SimdRegister t_mask_a = AllocTempSimdReg();
+      SimdRegister t_mask_b = AllocTempSimdReg();
+      SimdRegister t_an_sub = AllocTempSimdReg();
+      SimdRegister t_bn_sub = AllocTempSimdReg();
+      if (!success()) { return false; }
+      as_.Movdqa(t_mask_a, xn);
+      cmpunord(t_mask_a, t_mask_a);   // 1s where a is NaN
+      as_.Movdqa(t_mask_b, xm);
+      cmpunord(t_mask_b, t_mask_b);   // 1s where b is NaN
+      as_.Movdqa(t_an_sub, t_mask_a);
+      as_.Pand(t_an_sub, xm);          // mask_a & b
+      as_.Movdqa(t_bn_sub, t_mask_b);
+      as_.Pand(t_bn_sub, xn);          // mask_b & a
+      as_.Pandn(t_mask_a, xn);         // ~mask_a & a
+      as_.Pandn(t_mask_b, xm);         // ~mask_b & b
+      as_.Por(t_mask_a, t_an_sub);     // a' in t_mask_a
+      as_.Por(t_mask_b, t_bn_sub);     // b' in t_mask_b
+      // minab|minba|OR so the +-0 tie gets OR-of-signs (most-negative,
+      // ARM's FMINNM rule), not x86's "return 2nd source on tie". The
+      // operands are NaN-free here (NaN lanes were substituted above).
+      SimdRegister t_nm = AllocTempSimdReg();
+      if (!success()) { return false; }
+      as_.Movdqa(t_nm, t_mask_b);
+      minmax(t_nm, t_mask_a);          // min(b', a')
+      minmax(t_mask_a, t_mask_b);      // min(a', b')
+      as_.Por(t_mask_a, t_nm);
+      as_.Movdqa(xn, t_mask_a);
+    }
+    // Negate the FMIN result back to obtain FMAX = -FMIN(-a,-b).
+    if (is_max) as_.Pxor(xn, sign_mask);
+    return true;
+  }
+
   // FP arithmetic JIT
   //
   // FP16 (ftype=0b11) lowering: F16C round-trip.
@@ -482,7 +561,7 @@
   // mantissa fully covers a single-rounding narrowing from any FP16 op result.
   // Both the arithmetic and narrowing follow the guest FPCR rounding mode.
   // F16C is part of the IvyBridge+ baseline; bail to interpreter if absent.
-  void FpDataProc2(const Decoder::FpDataProc2Args& args) {
+  void FpDataProc2Lowering(const Decoder::FpDataProc2Args& args) {
     // Only handle single (ftype=00), double (ftype=01), and half (ftype=11).
     if (args.ftype == 0b10) { Undefined(); return; }
     if (args.ftype == 0b11 && !host_platform::kHasF16C) { success_ = false; return; }
@@ -498,9 +577,11 @@
     SimdRegister xmm_m = AllocTempSimdReg();
     if (!success()) { return; }
 
-    // Load operands.
+    // Min/max may already have used SIMD temporaries in the NaN guard.
+    const bool simple = args.opcode <= 0b0011 || args.opcode == 0b1000;
     if (is_double) {
-      as_.Movsd(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
+      if (simple) LoadFpFirst(xmm_n, args.rn, FpShape::kDouble);
+      else as_.Movsd(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
       as_.Movsd(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
     } else if (is_half) {
       as_.Pxor(xmm_n, xmm_n);
@@ -510,7 +591,8 @@
       as_.Pinsrw(xmm_m, {.base = Assembler::rbp, .disp = src_m_off}, int8_t{0});
       as_.Vcvtph2ps(xmm_m, xmm_m);
     } else {
-      as_.Movss(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
+      if (simple) LoadFpFirst(xmm_n, args.rn, FpShape::kSingle);
+      else as_.Movss(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
       as_.Movss(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
     }
 
@@ -533,80 +615,24 @@
         if (is_double) as_.Subsd(xmm_n, xmm_m);
         else as_.Subss(xmm_n, xmm_m);
         break;
-      // scalar FMAX / FMIN / FMAXNM / FMINNM / FNMUL JIT.
-      //
-      // FMAX/FMIN (NaN-propagating per ARM ARM): symmetric MAX with POR.
-      //   tmp = m; MAXP{S,D} tmp, n   ; tmp lane0 = NaN if any NaN else max
-      //   MAXP{S,D} n, m              ; n lane0   = NaN if any NaN else max
-      //   POR n, tmp                  ; bitwise OR keeps NaN exponent if any NaN
-      //
-      // FMAXNM/FMINNM (NaN-suppressing per ARM ARM): substitute NaN lanes
-      // with the other operand, then MAXP{S,D}.
-      //
-      // Operates on the vector forms because the SS/SD scalar MAX/MIN
-      // mnemonics are not exposed in the Berberis x86 assembler. For S/D
-      // only lane 0 matters (Movss/Movsd writes lane 0 only); for H the
-      // upper lanes are pre-zeroed by Pxor+Pinsrw, so MAXP{S,D} lanes 1..3
-      // = max(0, 0) = 0 and the F16C narrow produces zero in FP16 lanes
-      // 1..3 — matching the AArch64 Hd zero-extend semantic.
-      case 0b0100:    // FMAX
-      case 0b0101: {  // FMIN
-        SimdRegister tmp = AllocTempSimdReg();
-        if (!success()) { return; }
-        as_.Movdqa(tmp, xmm_m);
-        const bool is_max = (args.opcode == 0b0100);
-        if (is_max) {
-          if (is_double) {
-            as_.Maxpd(tmp, xmm_n);
-            as_.Maxpd(xmm_n, xmm_m);
-          } else {
-            as_.Maxps(tmp, xmm_n);
-            as_.Maxps(xmm_n, xmm_m);
-          }
-        } else {
-          if (is_double) {
-            as_.Minpd(tmp, xmm_n);
-            as_.Minpd(xmm_n, xmm_m);
-          } else {
-            as_.Minps(tmp, xmm_n);
-            as_.Minps(xmm_n, xmm_m);
-          }
+      // scalar FMAX / FMIN / FMAXNM / FMINNM run the packed sequence of
+      // EmitArmFpMinMax (the SS/SD scalar MAX/MIN mnemonics are not exposed
+      // in the Berberis x86 assembler). For S/D only lane 0 matters
+      // (Movss/Movsd writes lane 0 only); for H the upper lanes are
+      // pre-zeroed by Pxor+Pinsrw, so lanes 1..3 stay +0 and the F16C narrow
+      // produces zero in FP16 lanes 1..3, matching the AArch64 Hd zero-extend.
+      case 0b0100:  // FMAX
+      case 0b0101:  // FMIN
+      case 0b0110:  // FMAXNM
+      case 0b0111:  // FMINNM
+        if (!EmitArmFpMinMax(xmm_n,
+                             xmm_m,
+                             /*is_max=*/args.opcode == 0b0100 || args.opcode == 0b0110,
+                             /*is_nm=*/args.opcode >= 0b0110,
+                             is_double)) {
+          return;
         }
-        as_.Por(xmm_n, tmp);
         break;
-      }
-      case 0b0110:    // FMAXNM
-      case 0b0111: {  // FMINNM
-        SimdRegister mask_a = AllocTempSimdReg();
-        SimdRegister mask_b = AllocTempSimdReg();
-        SimdRegister an_sub = AllocTempSimdReg();
-        SimdRegister bn_sub = AllocTempSimdReg();
-        if (!success()) { return; }
-        as_.Movdqa(mask_a, xmm_n);
-        if (is_double) as_.Cmpunordpd(mask_a, mask_a);
-        else as_.Cmpunordps(mask_a, mask_a);
-        as_.Movdqa(mask_b, xmm_m);
-        if (is_double) as_.Cmpunordpd(mask_b, mask_b);
-        else as_.Cmpunordps(mask_b, mask_b);
-        as_.Movdqa(an_sub, mask_a);
-        as_.Pand(an_sub, xmm_m);
-        as_.Movdqa(bn_sub, mask_b);
-        as_.Pand(bn_sub, xmm_n);
-        as_.Pandn(mask_a, xmm_n);
-        as_.Pandn(mask_b, xmm_m);
-        as_.Por(mask_a, an_sub);
-        as_.Por(mask_b, bn_sub);
-        const bool is_max = (args.opcode == 0b0110);
-        if (is_max) {
-          if (is_double) as_.Maxpd(mask_a, mask_b);
-          else as_.Maxps(mask_a, mask_b);
-        } else {
-          if (is_double) as_.Minpd(mask_a, mask_b);
-          else as_.Minps(mask_a, mask_b);
-        }
-        as_.Movdqa(xmm_n, mask_a);
-        break;
-      }
       case 0b1000: {  // FNMUL: -(n * m)
         SimdRegister sign_xmm = AllocTempSimdReg();
         if (!success()) { return; }
@@ -638,6 +664,18 @@
       // register layout: result in low 16, rest zero.
       as_.Vcvtps2ph(xmm_n, xmm_n, int8_t{4});
       as_.Movdqu({.base = Assembler::rbp, .disp = dst_off}, xmm_n);
+      return;
+    }
+
+    // MOVSS/MOVSD from memory clear the upper lanes. Scalar arithmetic
+    // preserves them, including the sign flip of FNMUL (only lane 0).
+    // Keep the packed min/max path separate, including its NaN guard.
+    if (simple) {
+      if (args.opcode == 0b0001) {
+        StoreVReg(args.rd, xmm_n);
+      } else {
+        StoreFpResult(args.rd, xmm_n, is_double ? FpShape::kDouble : FpShape::kSingle);
+      }
       return;
     }
 

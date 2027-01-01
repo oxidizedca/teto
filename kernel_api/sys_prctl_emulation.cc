@@ -23,6 +23,13 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include <mutex>
+
+#include "art_heap_name.h"
+#include "berberis/base/scoped_errno.h"
+#include "berberis/guest_os_primitives/anon_pool.h"
+#include "berberis/guest_os_primitives/guest_map_shadow.h"
+
 #include "berberis/base/bit_util.h"
 #include "berberis/base/tracing.h"
 #include "berberis/guest_os_primitives/syscall_numbers.h"
@@ -34,6 +41,23 @@ int PrctlForGuest(int option,
                   unsigned long arg3,
                   unsigned long arg4,
                   unsigned long arg5) {
+  if (option == PR_SET_VMA && arg2 == PR_SET_VMA_ANON_NAME) {
+    // Even clearing a single page's name splits ART's userfaultfd-managed
+    // main heap and can break the next whole-heap mremap. Never inspect or
+    // rewrite the guest name pointer. Keep the check and operation together.
+    std::lock_guard<std::mutex> lock(GuestMapShadow::MappingMutex());
+    int error;
+    {
+      ScopedErrno save;
+      error = art_heap::CheckNameChange(arg3, arg4);
+    }
+    if (error) {
+      errno = error;
+      return -1;
+    }
+    anon_pool::reservations::Forget(reinterpret_cast<void*>(arg3), arg4);
+    return prctl(option, arg2, arg3, arg4, arg5);
+  }
   if (option == PR_SET_SECCOMP && arg2 == SECCOMP_MODE_FILTER) {
     auto prog = bit_cast<struct sock_fprog*>(arg3);
     for (int i = 0; i < prog->len; i++) {

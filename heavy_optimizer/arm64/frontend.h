@@ -21,10 +21,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
+#include <optional>
 
 #include "berberis/backend/x86_64/machine_ir.h"
 #include "berberis/backend/x86_64/machine_ir_builder.h"
 #include "berberis/base/arena_map.h"
+#include "berberis/base/arena_vector.h"
 #include "berberis/base/checks.h"
 #include "berberis/decoder/arm64/decoder.h"
 #include "berberis/decoder/arm64/semantics_player.h"
@@ -100,11 +103,14 @@ class HeavyOptimizerFrontend {
 
   explicit HeavyOptimizerFrontend(x86_64::MachineIR* machine_ir, GuestAddr pc)
       : pc_(pc),
+        region_entry_(pc),
         success_(true),
         builder_(machine_ir),
         flag_register_(machine_ir->AllocVReg()),
         is_uncond_branch_(false),
-        branch_targets_(machine_ir->arena()) {
+        branch_targets_(machine_ir->arena()),
+        fused_cond_branches_(machine_ir->arena()),
+        fused_selects_(machine_ir->arena()) {
     StartRegion();
   }
 
@@ -169,14 +175,22 @@ class HeavyOptimizerFrontend {
     return result;
   }
 
+  // The destination of a 32-bit x86 op that unconditionally writes it: that
+  // write zero-extends the result into the upper half (the ARM64 W-write), so
+  // the copy needs no MOVL of its own and the allocator may coalesce it away.
+  // A caller whose 32-bit op is conditional keeps an explicit MOVL.
+  [[nodiscard]] Register CopyForWrite32(Register value) { return Copy(value); }
+
   [[nodiscard]] bool success() const { return success_; }
 
   void Undefined(BailReason reason = BailReason::kUnimplemented);
   void Nop() {}
+  void SpinHint();
 
-  // DMB/DSB full barrier: lowers to MFENCE (x86 TSO lacks StoreLoad ordering).
+  // Full DMB/DSB must supply the StoreLoad ordering missing from x86 TSO.
   // The store-only/load-only barrier variants are NOPed in the decoder.
   void DataMemoryBarrier();
+  [[gnu::visibility("hidden")]] void DmbIsh();
 
   //
   // Immediate-form data processing.
@@ -334,13 +348,8 @@ class HeavyOptimizerFrontend {
   // CSEL/CSINC/CSINV/CSNEG Rd, Rn, Rm, cond:
   //   Rd = cond ? Rn : transform(Rm)
   // where transform is identity (CSEL), +1 (CSINC), ~ (CSINV), or - (CSNEG).
-  // Mirrors lite_translator.h::ConditionalSelect: materialize the false case
-  // (transform(Rm)) into a result register, then conditionally overwrite it with
-  // Rn when the condition holds. Structured with then/merge basic blocks (the
-  // overwrite happens in then_bb, both paths fall into merge_bb) like BranchCond,
-  // since the heavy IR has no condition-immediate CMOV adapter. AL/NV always
-  // select Rn. 32-bit forms zero-extend. Defined in the .cc (needs basic-block
-  // manipulation). Returns the result register.
+  // Build both arms, then use CMOV. Plain CSEL can consume the host flags
+  // of a preceding setter. Both W inputs are zero-extended before selection.
   Register ConditionalSelect(Decoder::ConditionalSelectOpcode opcode,
                              bool is_64bit,
                              Register src1,
@@ -401,14 +410,18 @@ class HeavyOptimizerFrontend {
   void FpFixedPointConversion(const Decoder::FpFixedPointArgs& args);
 
   void FpDataProc3(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra, uint8_t ftype, bool o1, bool o0);
+  void FpDataProc3Lowering(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra,
+                           uint8_t ftype, bool o1, bool o0);
 
   void FpMovImmediate(uint8_t rd, uint8_t imm8, uint8_t ftype);
 
   void FpIntConversion(const Decoder::FpIntConvArgs& args);
 
   void FpDataProc1(const Decoder::FpDataProc1Args& args);
+  void FpDataProc1Lowering(const Decoder::FpDataProc1Args& args);
 
   void FpDataProc2(const Decoder::FpDataProc2Args& args);
+  void FpDataProc2Lowering(const Decoder::FpDataProc2Args& args);
 
   // FCMP/FCMPE Sn/Dn, Sm/Dm (or #0.0): compare and set NZCV. Lowers to x86
   // UCOMIS{S,D} (now allowlisted as UcomiseXRegXReg) followed by the FP-specific
@@ -502,18 +515,21 @@ class HeavyOptimizerFrontend {
   void AdvSimdCopy(const Decoder::AdvSimdCopyArgs& args);
 
   void AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args);
+  void AdvSimdThreeSameLowering(const Decoder::AdvSimdThreeSameArgs& args);
 
   void AdvSimdThreeDiff(const Decoder::AdvSimdThreeDiffArgs& args);
 
   void AdvSimdSingleStruct(const Decoder::AdvSimdSingleStructArgs& args);
 
   void AdvSimdTwoRegMisc(const Decoder::AdvSimdTwoRegMiscArgs& args);
+  void AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwoRegMiscArgs& args);
 
   void AdvSimdScalarTwoRegMisc(const Decoder::AdvSimdScalarTwoRegMiscArgs& args);
 
   void AdvSimdScalarThreeSame(const Decoder::AdvSimdScalarThreeSameArgs& args);
 
   void AdvSimdScalarPairwise(const Decoder::AdvSimdScalarPairwiseArgs& args);
+  void AdvSimdScalarPairwiseLowering(const Decoder::AdvSimdScalarPairwiseArgs& args);
 
   void AdvSimdShiftByImm(const Decoder::AdvSimdShiftImmArgs& args);
 
@@ -583,10 +599,12 @@ class HeavyOptimizerFrontend {
 
   [[nodiscard]] bool IsRegionEndReached() const;
   void StartInsn();
+  void SetSnapshotInsn(const uint32_t* word) { snapshot_insn_ = word; }
   void Finalize(GuestAddr stop_pc);
 
   // Exported only for testing.
   [[nodiscard]] bool has_in_region_backedge() const { return has_in_region_backedge_; }
+  [[nodiscard]] bool jumps_to_entry() const { return jumps_to_entry_; }
 
   [[nodiscard]] const ArenaMap<GuestAddr, MachineInsnPosition>& branch_targets() const {
     return branch_targets_;
@@ -710,18 +728,41 @@ class HeavyOptimizerFrontend {
         raw);
   }
 
-  // ARM64 TBI (Top Byte Ignore): clear the top 8 bits of an address register
-  // before using it as a host x86 memory operand. ARM64 ignores the top byte of
-  // pointers in load/store; x86 does not, so we mask it ourselves. Returns a
-  // fresh register holding (base & 0x00FF'FFFF'FFFF'FFFF). Mirrors
-  // lite_translator.h::ApplyTbi (movq; shlq 8; shrq 8).
+  // Clear the top byte in a fresh register. Leave the tagged guest address
+  // intact for writeback and fault recovery. BZHI uses the low eight bits
+  // of the index register as the number of low bits to retain.
   [[nodiscard]] Register ApplyTbi(Register base) {
+    if (host_platform::kHasBMI2) {
+      return std::get<0>(Gen<x86_64::BzhiqRegRegReg>(base, GetImm(56)));
+    }
     Register tbi = Copy(base);
     tbi = std::get<0>(Gen<x86_64::ShlqRegImm, kNoSSA>(tbi, int8_t{8}));
     tbi = std::get<0>(Gen<x86_64::ShrqRegImm, kNoSSA>(tbi, int8_t{8}));
     return tbi;
   }
 
+  // 8/16-bit (B/H) LDR/STR (SIMD&FP) at [masked + disp] through a GP register:
+  // a load zero-extends with MOVZX, moves into a fresh XMM with MOVD (which
+  // clears bits 127:32) and commits the full 16-byte V[rt] slot; a store reads
+  // the low lane with MOVD and writes one byte or word. The memory access is
+  // recovery-wrapped.
+  void EmitSimdLoadStoreNarrow(bool is_store,
+                               Decoder::SimdLoadStoreSize size,
+                               Register masked,
+                               int32_t disp,
+                               int32_t vreg_off);
+
+  // Vector SQDMULH/SQRDMULH (size 01 or 10) on loaded operands; the caller
+  // bails first unless SqdmulhVecSupported. Clobbers xn.
+  [[nodiscard]] static bool SqdmulhVecSupported(uint8_t size, bool is_round);
+  [[nodiscard]] FpRegister EmitSqdmulhVec(FpRegister xn, FpRegister xm, uint8_t size, bool is_round);
+
+  // Broadcast lane `index` of xm (16-bit lanes when is_halfword, else 32-bit).
+  void EmitBroadcastVmLane(FpRegister xm, bool is_halfword, uint8_t index);
+
+  // `lea addr, [base + index * (1 << shift_amount)]` into a fresh register;
+  // shift_amount is 0-3.
+  [[nodiscard]] Register EmitLeaBaseIndex(Register base, Register index, uint8_t shift_amount);
   [[nodiscard]] Register EmitRegOffsetAddr(Register base,
                                            Register offset_reg,
                                            uint8_t extend_type,
@@ -777,6 +818,14 @@ class HeavyOptimizerFrontend {
                                                int8_t{4});
     SetVRegScalar(reg, val, /*is_double=*/false);
   }
+
+  // ARM FMAX/FMIN/FMAXNM/FMINNM on every FP32 (or FP64) lane of `n` and `m`; both
+  // registers are clobbered. Returns the register holding the result.
+  [[nodiscard]] FpRegister EmitArmFpMinMax(FpRegister n,
+                                           FpRegister m,
+                                           bool is_max,
+                                           bool is_nm,
+                                           bool is_double);
 
   // Widen the FP16 lanes of the 16-byte guest V slot at `voff` to FP32 for a heavy
   // vector FP16 op. The low 4 halves (lanes 0..3) land as 4 FP32 in `*lo`; for q (.8H)
@@ -914,11 +963,49 @@ class HeavyOptimizerFrontend {
   // not be kAl/kNv (those are unconditional and handled by the caller).
   [[nodiscard]] Register EmitArmCondPredicate(Decoder::Condition cond);
 
+  // Keep the condition and its FLAGS operand together. Consume it in
+  // this basic block, before emitting another flag-setting instruction.
+  struct ConditionTest {
+    x86_64::Assembler::Condition taken;
+    Register flags;
+  };
+  [[nodiscard]] ConditionTest EmitConditionTest(Decoder::Condition cond);
+
   // Emit a conditional branch to then_bb when `cond` is met, else_bb otherwise,
-  // by testing the EmitArmCondPredicate result.
+  // by testing the NZCV word directly (no 0/1 predicate is built).
   void EmitCondBranch(Decoder::Condition cond,
                       MachineBasicBlock* then_bb,
                       MachineBasicBlock* else_bb);
+
+  // Temporarily remove the packing and store of NZCV so a B.cond or CSEL
+  // can use the host flags. The gap starts at the first guest instruction
+  // after the setter that would rely on the deferred store.
+  struct NZCVStoreTail {
+    Register raw;
+    Register host_flags;
+    bool is_sub;
+    x86_64::Assembler::Condition host_cond;
+    GuestAddr gap_begin;
+  };
+  // At most this many machine instructions between the store and the condition consumer.
+  static constexpr size_t kMaxNZCVGapInsns = 256;
+  [[nodiscard]] std::optional<NZCVStoreTail> TakeNZCVStoreTail(Decoder::Condition cond);
+  [[nodiscard]] static bool IsNZCVStore(const MachineInsn* insn);
+  [[nodiscard]] static bool IsNZCVGapInsn(const MachineInsn* insn);
+  void EmitNZCVStoreTail(const NZCVStoreTail& tail);
+
+  // A B.cond that branches on its setter's host flags. Only the fall-through
+  // path from the setter has those flags, so a B.cond that an in-region jump
+  // also targets gets a separate entry block, and a jump into the gap exits
+  // the region (AddFusedCondBranchEntries).
+  struct FusedCondBranch {
+    GuestAddr addr;
+    Decoder::Condition cond;
+    NZCVStoreTail tail;
+    MachineBasicBlock* then_bb;
+    MachineBasicBlock* else_bb;
+  };
+  void AddFusedCondBranchEntries();
 
   // Map the x86 EFLAGS a preceding UCOMIS{S,D} left in `flags_vreg` to ARM64 FP
   // NZCV and store the packed word into ThreadState.cpu.flags. Bit-exact with
@@ -943,6 +1030,14 @@ class HeavyOptimizerFrontend {
 
   void GenJump(GuestAddr target);
   void ExitGeneratedCode(GuestAddr target);
+
+  // NaN guards: FMAX/FMIN-family instructions with a NaN source leave the region for the
+  // interpreter (PseudoJump kind kInterpret); arithmetic results holding x86's negative default NaN get
+  // Arm's positive one. Mirrors lite's FpNaNGuardSources/FpNaNGuardResult, which say more.
+  void FpNaNGuardSources(std::initializer_list<uint8_t> srcs, bool is_double, int lanes);
+  void FpNaNGuardResult(uint8_t rd, bool is_double);
+  // Flags of a test that is non-zero when one of the low `bytes` bytes of nan_mask is set.
+  Register TestNaNMask(SimdReg nan_mask, int bytes);
   void ExitRegionIndirect(Register target);
 
   // After a faulting host memory access, split off a recovery basic block that
@@ -966,6 +1061,9 @@ class HeavyOptimizerFrontend {
   }
 
   GuestAddr pc_;
+  const GuestAddr region_entry_;
+  const uint32_t* snapshot_insn_ = nullptr;
+  bool jumps_to_entry_ = false;
   bool success_;
   x86_64::MachineIRBuilder builder_;
   MachineReg flag_register_;
@@ -981,6 +1079,14 @@ class HeavyOptimizerFrontend {
   // branch targets the region jumps to. A target outside the current region has
   // an uninitialized position (its basic block is nullptr).
   ArenaMap<GuestAddr, MachineInsnPosition> branch_targets_;
+  // Every B.cond of the region that BranchCond fused with its setter.
+  ArenaVector<FusedCondBranch> fused_cond_branches_;
+  // Inclusive guest ranges which depend on FLAGS from a preceding setter.
+  struct SelectRange {
+    GuestAddr first;
+    GuestAddr last;
+  };
+  ArenaVector<SelectRange> fused_selects_;
 
   template <typename... T>
   static constexpr void UNUSED_ARGS(const T&...) {}

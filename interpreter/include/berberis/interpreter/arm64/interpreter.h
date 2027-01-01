@@ -29,6 +29,10 @@ void InterpretInsn(ThreadState* state);
 // to eliminate per-instruction construction overhead (~3x faster).
 void InterpretBatch(ThreadState* state, int max_insns, TranslationCache* cache);
 
+// Only the runtime dispatcher can request translation of a hot successor.
+__attribute__((visibility("hidden"))) void InterpretDispatchBatch(
+    ThreadState* state, int max_insns, TranslationCache* cache, bool allow_jit);
+
 }  // namespace berberis
 
 #endif  // BERBERIS_INTERPRETER_ARM64_INTERPRETER_H_

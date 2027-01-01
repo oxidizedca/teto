@@ -17,9 +17,12 @@
 #ifndef BERBERIS_GUEST_OS_PRIMITIVES_GUEST_THREAD_H_
 #define BERBERIS_GUEST_OS_PRIMITIVES_GUEST_THREAD_H_
 
+#include <atomic>
+#include <cstddef>
 #include <csetjmp>  // jmp_buf
 #include <csignal>  // stack_t
 #include <memory>
+#include <type_traits>
 
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state_opaque.h"
@@ -149,6 +152,28 @@ class GuestThread {
   void* sig_alt_stack_ = nullptr;
   size_t sig_alt_stack_size_ = 0;
 };
+
+// The image libc proxy inlines GuestThread accessors. Keep the original
+// object intact and use the rest of its existing allocation for JIT state.
+struct GuestThreadStorage {
+  GuestThread thread;
+  std::atomic<uint64_t> jit_epoch{0};
+  // Local to the executing thread, including reentry from a signal handler.
+  std::atomic<bool> jit_nested{false};
+};
+
+static_assert(std::is_standard_layout_v<GuestThreadStorage>);
+static_assert(offsetof(GuestThreadStorage, thread) == 0);
+static_assert(std::atomic<uint64_t>::is_always_lock_free);
+
+inline std::atomic<uint64_t>& JitEpoch(GuestThread* thread) {
+  // A standard-layout object and its first member are pointer-interconvertible.
+  return reinterpret_cast<GuestThreadStorage*>(thread)->jit_epoch;
+}
+
+inline std::atomic<bool>& JitNested(GuestThread* thread) {
+  return reinterpret_cast<GuestThreadStorage*>(thread)->jit_nested;
+}
 
 using GuestThreadExitListenerFn = void (*)(pid_t);
 

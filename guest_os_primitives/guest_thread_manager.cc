@@ -20,6 +20,9 @@
 
 #include "berberis/base/checks.h"
 #include "berberis/base/tracing.h"
+#include "berberis/guest_os_primitives/anon_pool.h"
+#include "berberis/guest_os_primitives/guest_map_shadow.h"
+#include "berberis/runtime_primitives/hot_profile.h"
 #include "berberis/guest_os_primitives/guest_thread.h"
 #include "berberis/guest_os_primitives/guest_thread_manager.h"
 #include "berberis/instrument/guest_thread.h"
@@ -27,6 +30,9 @@
 #include "guest_thread_manager_impl.h"
 #include "guest_thread_map.h"
 #include "scoped_signal_blocker.h"
+
+#include "berberis/runtime_primitives/jit_retire.h"
+#include "berberis/runtime_primitives/translation_cache.h"
 
 namespace berberis {
 
@@ -55,8 +61,33 @@ GuestThreadExitListenerFn RegisterGuestThreadExitListener(GuestThreadExitListene
 
 // Not thread safe, not async signals safe!
 void InitGuestThreadManager() {
+  jit_retire::oldest_reader.store(+[](uint64_t request, unsigned* requested) {
+    // A signal handler also looks up the current guest in this registry.
+    ScopedSignalBlocker block;
+    return GuestThreadMap::GetInstance()->OldestReader(request, requested);
+  });
   // Here we don't need pthread_once, which is not reentrant due to spinlocks.
   CHECK_EQ(0, pthread_key_create(&g_guest_thread_key, GuestThreadDtor));
+  CHECK_EQ(0, pthread_atfork(
+                  [] {
+                    hot_profile::Stop();
+                    GuestMapShadow::MappingMutex().lock();
+                    TranslationCache::GetInstance()->PrepareFork();
+                    anon_pool::ForkPrepare();
+                    jit_retire::PrepareFork();
+                  },
+                  [] {
+                    jit_retire::FinishFork();
+                    anon_pool::reservations::AfterFork(false);
+                    TranslationCache::GetInstance()->FinishFork(false);
+                    GuestMapShadow::MappingMutex().unlock();
+                  },
+                  [] {
+                    jit_retire::FinishFork();
+                    anon_pool::reservations::AfterFork(true);
+                    TranslationCache::GetInstance()->FinishFork(true);
+                    GuestMapShadow::MappingMutex().unlock();
+                  }));
 }
 
 GuestThread* GetCurrentGuestThread() {
@@ -137,8 +168,7 @@ void FlushGuestCodeCache() {
     // cache before continuing to guest code.
     if (tid != current_tid) {
       // Set thread's pending signals to present to force it to dispatcher.
-      // ATTENTION! this is the only place we access pending_signals_status
-      // from other thread!
+      // Same cooperative request as GuestThreadMap::OldestReader.
       uint8_t old_status = kPendingSignalsEnabled;
       GetPendingSignalsStatusAtomic(*thread->state())
           .compare_exchange_strong(old_status, kPendingSignalsPresent, std::memory_order_acq_rel);

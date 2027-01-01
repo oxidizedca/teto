@@ -1180,27 +1180,28 @@
       return;
     }
 
-    int32_t vn_off = VRegOffset(args.rn);
-    int32_t vm_off = VRegOffset(args.rm);
-    int32_t vd_off = VRegOffset(args.rd);
-
+    const int32_t vm_off = VRegOffset(args.rm);
+    SimdRegister xmm_d = needs_fma ? AllocTempSimdReg() : no_simd_register;
     SimdRegister xmm_n = AllocTempSimdReg();
     SimdRegister xmm_m = AllocTempSimdReg();
     if (!success()) { return; }
 
-    as_.Movdqu(xmm_n, {.base = Assembler::rbp, .disp = vn_off});
-    as_.Movdqu(xmm_m, {.base = Assembler::rbp, .disp = vm_off});
-
-    // Broadcast lane args.index of xmm_m across all lanes.
-    if (is_double) {
-      // FP64: index 0 -> 0x44 (lanes 0,1,0,1 -> [lo,hi,lo,hi] copies low qword);
-      //       index 1 -> 0xEE (lanes 2,3,2,3 -> copies high qword).
-      const int8_t imm = (args.index == 0) ? int8_t{0x44} : int8_t{static_cast<int8_t>(0xEEu)};
-      as_.Pshufd(xmm_m, xmm_m, imm);
+    if (needs_fma) {
+      LoadFpFirst(xmm_d, args.rd, FpShape::kVector);
+      LoadVReg(xmm_n, args.rn);
     } else {
-      // FP32: replicate the same 2-bit field 4 times.
-      const uint8_t i = args.index & 0b11;
-      const int8_t imm = static_cast<int8_t>((i << 6) | (i << 4) | (i << 2) | i);
+      LoadFpFirst(xmm_n, args.rn, FpShape::kVector);
+    }
+    // Broadcast directly from the register slot when supported. Otherwise
+    // retain the original load and shuffle.
+    if (!is_double && host_platform::kHasAVX) {
+      as_.Vbroadcastss(xmm_m, {.base = Assembler::rbp, .disp = vm_off + 4 * (args.index & 3)});
+    } else if (is_double && host_platform::kHasSSE3) {
+      as_.Movddup(xmm_m, {.base = Assembler::rbp, .disp = vm_off + 8 * (args.index != 0)});
+    } else {
+      as_.Movdqu(xmm_m, {.base = Assembler::rbp, .disp = vm_off});
+      const int8_t imm = is_double ? static_cast<int8_t>(args.index == 0 ? 0x44 : 0xee)
+                                   : static_cast<int8_t>((args.index & 3) * 0x55);
       as_.Pshufd(xmm_m, xmm_m, imm);
     }
 
@@ -1279,9 +1280,6 @@
 
       xmm_result = xmm_input_unord;
     } else {
-      SimdRegister xmm_d = AllocTempSimdReg();
-      if (!success()) { return; }
-      as_.Movdqu(xmm_d, {.base = Assembler::rbp, .disp = vd_off});
       if (args.opcode == Op::kFmla) {
         if (is_double) as_.Vfmadd231pd(xmm_d, xmm_n, xmm_m);
         else            as_.Vfmadd231ps(xmm_d, xmm_n, xmm_m);
@@ -1293,12 +1291,8 @@
       xmm_result = xmm_d;
     }
 
-    if (!args.q) {
-      // Zero upper 64 bits (D-register semantics).
-      as_.Pslldq(xmm_result, int8_t{8});
-      as_.Psrldq(xmm_result, int8_t{8});
-    }
-    as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xmm_result);
+    if (!args.q) MaskLow64(xmm_result);
+    StoreFpResult(args.rd, xmm_result, FpShape::kVector);
   }
 
   // AdvSIMD scalar x indexed element — JIT lowering for FMULX scalar by
@@ -1555,64 +1549,38 @@
       return;
     }
 
-    // FMUL / FMLA / FMLS — simpler scalar lowering without the FMULX
-    // saturation shape.  Load Vn/Vm into XMM regs, broadcast the indexed
-    // lane of Vm into lane 0 (Pshufd works regardless of the upper-lane
-    // garbage we'll later zero), then issue the scalar SS/SD instruction.
+    // Scalar FMUL/FMLA/FMLS only read one lane of Vm. The first
+    // operand supplies zero upper lanes, preserved by MULSS/SD and
+    // scalar FMA3. Keep FMULX's special-case fixups on their own path.
     if (args.opcode != Op::kFmulx) {
-      int32_t vn_off = VRegOffset(args.rn);
-      int32_t vm_off = VRegOffset(args.rm);
-      int32_t vd_off = VRegOffset(args.rd);
+      const FpShape shape = is_double ? FpShape::kDouble : FpShape::kSingle;
+      const int32_t lane = is_double ? 8 * (args.index != 0) : 4 * (args.index & 3);
+      auto load_scalar = [&](SimdRegister dst, int32_t off) {
+        if (is_double) as_.Movsd(dst, {.base = Assembler::rbp, .disp = off});
+        else           as_.Movss(dst, {.base = Assembler::rbp, .disp = off});
+      };
 
-      SimdRegister xmm_n = AllocTempSimdReg();
+      SimdRegister result = AllocTempSimdReg();
       SimdRegister xmm_m = AllocTempSimdReg();
       if (!success()) { return; }
-      as_.Movdqu(xmm_n, {.base = Assembler::rbp, .disp = vn_off});
-      as_.Movdqu(xmm_m, {.base = Assembler::rbp, .disp = vm_off});
-
-      // Move the indexed lane of Vm into lane 0.  Use Pshufd to broadcast
-      // (the upper lanes are about to be zeroed anyway).
-      if (is_double) {
-        const int8_t imm = (args.index == 0) ? int8_t{0x44} : int8_t{static_cast<int8_t>(0xEEu)};
-        as_.Pshufd(xmm_m, xmm_m, imm);
+      LoadFpFirst(result, needs_fma ? args.rd : args.rn, shape);
+      load_scalar(xmm_m, VRegOffset(args.rm) + lane);
+      if (!needs_fma) {
+        if (is_double) as_.Mulsd(result, xmm_m);
+        else           as_.Mulss(result, xmm_m);
       } else {
-        const uint8_t i = args.index & 0b11;
-        const int8_t imm = static_cast<int8_t>((i << 6) | (i << 4) | (i << 2) | i);
-        as_.Pshufd(xmm_m, xmm_m, imm);
-      }
-
-      SimdRegister xmm_result = no_simd_register;
-      if (args.opcode == Op::kFmul) {
-        // Scalar multiply: lane 0 of xmm_n = Vn.lane0 * Vm.lane[index].
-        // Upper lanes of xmm_n still hold Vn — zero them below.
-        if (is_double) as_.Mulsd(xmm_n, xmm_m);
-        else           as_.Mulss(xmm_n, xmm_m);
-        xmm_result = xmm_n;
-      } else {
-        // FMLA / FMLS: Vd.lane0 = Vd.lane0 ± Vn.lane0 * Vm.lane[index].
-        SimdRegister xmm_d = AllocTempSimdReg();
+        SimdRegister xmm_n = AllocTempSimdReg();
         if (!success()) { return; }
-        as_.Movdqu(xmm_d, {.base = Assembler::rbp, .disp = vd_off});
+        load_scalar(xmm_n, VRegOffset(args.rn));
         if (args.opcode == Op::kFmla) {
-          if (is_double) as_.Vfmadd231sd(xmm_d, xmm_n, xmm_m);
-          else           as_.Vfmadd231ss(xmm_d, xmm_n, xmm_m);
+          if (is_double) as_.Vfmadd231sd(result, xmm_n, xmm_m);
+          else           as_.Vfmadd231ss(result, xmm_n, xmm_m);
         } else {
-          // FMLS: Vd = Vd + (-Vn)*Vm  (single fused rounding).
-          if (is_double) as_.Vfnmadd231sd(xmm_d, xmm_n, xmm_m);
-          else           as_.Vfnmadd231ss(xmm_d, xmm_n, xmm_m);
+          if (is_double) as_.Vfnmadd231sd(result, xmm_n, xmm_m);
+          else           as_.Vfnmadd231ss(result, xmm_n, xmm_m);
         }
-        xmm_result = xmm_d;
       }
-
-      // Scalar destination: zero the upper lanes of Vd.
-      if (is_double) {
-        as_.Pslldq(xmm_result, int8_t{8});
-        as_.Psrldq(xmm_result, int8_t{8});
-      } else {
-        as_.Pslldq(xmm_result, int8_t{12});
-        as_.Psrldq(xmm_result, int8_t{12});
-      }
-      as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xmm_result);
+      StoreFpResult(args.rd, result, shape);
       return;
     }
 

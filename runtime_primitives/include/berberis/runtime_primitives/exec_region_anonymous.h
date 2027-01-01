@@ -40,6 +40,7 @@ class ExecRegionAnonymousFactory {
   // "mmap(size=4194304, prot=0x5, ...) failed: Out of memory" raised from
   // MmapImplOrDie deep under TryLiteTranslateAndInstallRegion.
   static ExecRegion TryCreate(size_t size);
+  [[gnu::visibility("hidden")]] static ExecRegion TryCreateAdaptive(size_t size);
   // endregion
 };
 

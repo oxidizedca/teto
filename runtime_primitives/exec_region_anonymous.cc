@@ -18,8 +18,11 @@
 
 #include <sys/mman.h>
 
+
 #include "berberis/base/fd.h"
 #include "berberis/base/mmap.h"
+#include "berberis/base/scoped_errno.h"
+#include "berberis/runtime_primitives/jit_pages.h"
 
 namespace berberis {
 
@@ -28,7 +31,7 @@ namespace {
 // region digitalis
 // Shared body for Create/TryCreate. When `fatal` is false every failing step
 // unwinds cleanly and yields an empty ExecRegion.
-ExecRegion CreateImpl(size_t size, bool fatal);
+ExecRegion CreateImpl(size_t size, bool fatal, const char* name = "exec");
 // endregion
 
 }  // namespace
@@ -43,17 +46,32 @@ ExecRegion ExecRegionAnonymousFactory::TryCreate(size_t size) {
 }
 // endregion
 
+// Distinguish our RX region from ordinary 4 MiB mappings in external probes.
+ExecRegion ExecRegionAnonymousFactory::TryCreateAdaptive(size_t size) {
+  return CreateImpl(size, false, "teto-hot");
+}
+
 namespace {
 
-ExecRegion CreateImpl(size_t size, bool fatal) {
+ExecRegion CreateImpl(size_t size, bool fatal, const char* name) {
   size = AlignUpPageSize(size);
 
-  auto fd = CreateMemfdOrDie("exec");
+  // Optional pools also need to tolerate descriptor exhaustion.
+  ScopedErrno preserve;
+  int fd = fatal ? CreateMemfdOrDie(name)
+                 : static_cast<int>(RawSyscall(__NR_memfd_create, bit_cast<long>(name),
+                                               MFD_CLOEXEC));
+  if (fd < 0) return {};
   // region digitalis - tag as host-owned so a concurrent guest fd sweep can't
   // close the fd between here and the maps below; see fd.h.
   TagHostOwnedFdUnsafe(fd);
   // endregion
-  FtruncateOrDie(fd, static_cast<off64_t>(size));
+  if (fatal) {
+    FtruncateOrDie(fd, static_cast<off64_t>(size));
+  } else if (ftruncate64(fd, static_cast<off64_t>(size)) != 0) {
+    CloseHostOwnedFdUnsafe(fd);
+    return {};
+  }
 
 #if defined(__x86_64__)
   constexpr int kBerberisFlags = kMmapBerberis32Bit;
@@ -65,12 +83,16 @@ ExecRegion CreateImpl(size_t size, bool fatal) {
   // region digitalis
   // Non-fatal path: map with MmapImpl and unwind on failure so the caller can
   // fall back to interpreting the region.
+  void* exec = jit_pages::MapExecutable(fd, size);
+  if (exec == MAP_FAILED) {
+    MmapImplArgs args{.size = size,
+                      .prot = PROT_READ | PROT_EXEC,
+                      .flags = MAP_SHARED,
+                      .fd = fd,
+                      .berberis_flags = kBerberisFlags};
+    exec = fatal ? MmapImplOrDie(args) : MmapImpl(args);
+  }
   if (!fatal) {
-    void* exec = MmapImpl({.size = size,
-                           .prot = PROT_READ | PROT_EXEC,
-                           .flags = MAP_SHARED,
-                           .fd = fd,
-                           .berberis_flags = kBerberisFlags});
     if (exec == MAP_FAILED) {
       CloseHostOwnedFdUnsafe(fd);
       return ExecRegion{};
@@ -88,11 +110,7 @@ ExecRegion CreateImpl(size_t size, bool fatal) {
   // endregion
 
   ExecRegion result{
-      static_cast<uint8_t*>(MmapImplOrDie({.size = size,
-                                           .prot = PROT_READ | PROT_EXEC,
-                                           .flags = MAP_SHARED,
-                                           .fd = fd,
-                                           .berberis_flags = kBerberisFlags})),
+      static_cast<uint8_t*>(exec),
       static_cast<uint8_t*>(MmapImplOrDie(
           {.size = size, .prot = PROT_READ | PROT_WRITE, .flags = MAP_SHARED, .fd = fd})),
       size};

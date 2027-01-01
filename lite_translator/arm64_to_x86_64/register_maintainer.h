@@ -17,6 +17,7 @@
 #ifndef BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_REGISTER_MAINTAINER_H_
 #define BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_REGISTER_MAINTAINER_H_
 
+#include <bitset>
 #include <optional>
 
 #include "berberis/base/checks.h"
@@ -26,17 +27,14 @@ namespace berberis {
 template <typename RegType>
 class RegMaintainer {
  public:
-  RegMaintainer() : reg_(std::nullopt), modified_(false) {}
+  RegMaintainer() : reg_(std::nullopt) {}
 
   RegType GetMapped() const { return reg_.value(); }
   void Map(RegType reg) { reg_ = std::optional<RegType>(reg); }
   bool IsMapped() const { return reg_.has_value(); }
-  void NoticeModified() { modified_ = true; }
-  bool IsModified() const { return modified_; }
 
  private:
   std::optional<RegType> reg_;
-  bool modified_;
 };
 
 template <typename RegType, unsigned size>
@@ -59,15 +57,18 @@ class RegisterFileMaintainer {
 
   void NoticeModified(unsigned i) {
     CHECK_LT(i, size);
-    arr_[i].NoticeModified();
+    modified_[i] = true;
   }
 
   bool IsModified(unsigned i) const {
     CHECK_LT(i, size);
-    return arr_[i].IsModified();
+    return modified_[i];
   }
 
+  std::bitset<size> Modified() const { return modified_; }
+
  private:
+  std::bitset<size> modified_{};
   RegMaintainer<RegType> arr_[size];
 };
 

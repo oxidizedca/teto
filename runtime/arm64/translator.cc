@@ -24,11 +24,14 @@
 #include "berberis/assembler/machine_code.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
 #include "berberis/interpreter/arm64/interpreter.h"
+#include "berberis/runtime_primitives/hot_profile.h"
 #include "berberis/runtime_primitives/code_pool.h"
 #include "berberis/runtime_primitives/host_code.h"
 #include "berberis/runtime_primitives/profiler_interface.h"
 #include "berberis/runtime_primitives/translation_cache.h"
 #include "berberis/runtime_primitives/virtual_guest_call_frame.h"
+
+#include "berberis/runtime_primitives/jit_retire.h"
 
 namespace berberis {
 
@@ -49,8 +52,24 @@ alignas(4) uint32_t g_native_bridge_call_guest[] = {
 HostCodePiece InstallTranslated(MachineCode* machine_code,
                                 GuestAddr pc,
                                 size_t size,
-                                const char* prefix) {
-  HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(machine_code);
+                                const char* prefix,
+                                bool counted,
+                                bool hot) {
+  HostCodeAddr host_code = jit_retire::InstallIfMutable(machine_code, pc);
+  // Only counted first-gear code is transient. Keep promoted Lite and
+  // Heavy together, preserving both the mutable pool and the normal fallback.
+  if (!host_code && counted) {
+    if (auto* pool = GetColdCodePoolInstance()) host_code = pool->Add(machine_code);
+  }
+  if (!host_code && !counted && hot && !hot_profile::adaptive_mode.load(std::memory_order_relaxed)) {
+    const bool verified = hot_profile::verified::Match(pc);
+    host_code = TryInstallHot(machine_code, verified || hot_profile::FilePredicted(pc));
+    if (verified) {
+      hot_profile::verified::used.fetch_add(1, std::memory_order_relaxed);
+      if (host_code) hot_profile::verified::installed.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+  if (!host_code) host_code = GetDefaultCodePoolInstance()->Add(machine_code);
   ProfilerLogGeneratedCode(AsHostCode(host_code), machine_code->install_size(), pc, size, prefix);
   return {host_code, machine_code->install_size()};
 }

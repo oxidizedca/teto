@@ -28,6 +28,22 @@ namespace berberis::host_platform {
 namespace {
 
 #if defined(__i386__) || defined(__x86_64__)
+VectorCapabilities InitVectorCapabilities() {
+  unsigned eax, ebx, ecx, edx;
+  if (__get_cpuid_max(0, nullptr) < 7) return {};
+  __cpuid(1, eax, ebx, ecx, edx);
+  if (!(ecx & bit_OSXSAVE) || !(ecx & bit_AVX)) return {};
+  unsigned xcr0;
+  asm volatile("xgetbv" : "=a"(xcr0), "=d"(edx) : "c"(0));
+  if ((xcr0 & 0x6) != 0x6) return {};  // XMM and YMM state
+  __cpuid_count(7, 0, eax, ebx, ecx, edx);
+  // EVEX also needs opmask and both ZMM state components for VL forms.
+  const bool vl = (xcr0 & 0xe0) == 0xe0 && (ebx & bit_AVX512F) && (ebx & bit_AVX512VL);
+  return {bool(ebx & bit_AVX2),
+          vl && (ebx & bit_AVX512CD),
+          vl && (ebx & bit_AVX512BW) && (ecx & bit_AVX512BITALG)};
+}
+
 auto Init() {
   PlatformCapabilities platform_capabilities = {};
   unsigned int eax, ebx, ecx, edx;
@@ -79,6 +95,7 @@ auto Init() {
 
 #if defined(__i386__) || defined(__x86_64__)
 const PlatformCapabilities kPlatformCapabilities = Init();
+const VectorCapabilities kVectorCapabilities = InitVectorCapabilities();
 #endif
 
 }  // namespace berberis::host_platform

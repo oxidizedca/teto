@@ -18,6 +18,8 @@
 #define BERBERIS_HEAVY_OPTIMIZER_ARM64_HEAVY_OPTIMIZE_REGION_H_
 
 #include <cstddef>
+#include <memory>
+#include <optional>
 #include <tuple>
 
 #include "berberis/assembler/machine_code.h"
@@ -49,6 +51,31 @@ std::tuple<GuestAddr, bool, size_t> HeavyOptimizeRegion(
     MachineCode* machine_code,
     const HeavyOptimizeParams& params = HeavyOptimizeParams(),
     bool* out_has_in_region_backedge = nullptr);
+
+// Runtime gear-up only. Declined regions emit no machine code. Return the end
+// of an installable region (including eligible partial loops), or nullopt.
+std::optional<GuestAddr> GenerateHeavyRegionForGearUp(
+    GuestAddr pc, MachineCode* machine_code, const HeavyOptimizeParams& params,
+    size_t (*get_min_insns)());
+
+// The guest-facing decode pass stays on the submitting thread. This
+// opaque owner keeps the arena and IR together across the queue handoff.
+struct PreparedHeavyRegion;
+struct PreparedHeavyDeleter {
+  void operator()(PreparedHeavyRegion* plan) const;
+};
+using PreparedHeavyPtr = std::unique_ptr<PreparedHeavyRegion, PreparedHeavyDeleter>;
+
+PreparedHeavyPtr PrepareHeavyRegion(GuestAddr pc,
+                                    const HeavyOptimizeParams& params,
+                                    size_t (*get_min_insns)(),
+                                    GuestAddr* end_pc,
+                                    bool* immediate);
+void EmitPreparedHeavy(PreparedHeavyRegion& plan, MachineCode* code);
+
+// Snapshot points to the words covering [pc, end). Only emit a complete region.
+bool TranslateHeavySnapshot(GuestAddr pc, GuestAddr end, const uint32_t* snapshot,
+                            MachineCode* code);
 
 }  // namespace berberis
 

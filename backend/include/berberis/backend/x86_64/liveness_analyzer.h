@@ -47,17 +47,11 @@ class LivenessAnalyzer {
 
   MachineReg GetNextLiveIn(const MachineBasicBlock* bb, MachineReg prev) const {
     CHECK(prev == kInvalidMachineReg || prev.IsVReg());
-    CHECK(prev == kInvalidMachineReg || prev.GetVRegIndex() < static_cast<uint32_t>(NumVReg()));
-
-    for (uint32_t vreg_index = (prev == kInvalidMachineReg ? 0 : prev.GetVRegIndex() + 1);
-         vreg_index < static_cast<uint32_t>(NumVReg());
-         vreg_index++) {
-      MachineReg vreg = MachineReg::CreateVRegFromIndex(vreg_index);
-      if (IsLiveIn(bb, vreg)) {
-        return vreg;
-      }
-    }
-    return kInvalidMachineReg;
+    const auto& live = live_in_.at(bb->id());
+    const size_t first = prev == kInvalidMachineReg ? 0 : prev.GetVRegIndex() + 1;
+    CHECK(first <= live.Size());
+    const size_t next = live.Next(first);
+    return next == live.Size() ? kInvalidMachineReg : MachineReg::CreateVRegFromIndex(next);
   }
 
  private:

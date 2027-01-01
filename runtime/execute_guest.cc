@@ -25,7 +25,22 @@
 #include "berberis/runtime_primitives/runtime_library.h"
 #include "berberis/runtime_primitives/translation_cache.h"
 
+#include "berberis/runtime_primitives/jit_retire.h"
+
 namespace berberis {
+
+void jit_retire::Park(ThreadState* state) {
+  auto* thread = GetGuestThread(*state);
+  if (!JitNested(thread).load(std::memory_order_relaxed))
+    JitEpoch(thread).store(0, std::memory_order_release);
+}
+
+void jit_retire::Resume(ThreadState* state) {
+  auto* thread = GetGuestThread(*state);
+  // Use the same SC store-before-load barrier as ExecuteGuest.
+  if (!JitNested(thread).load(std::memory_order_relaxed))
+    JitEpoch(thread).store(generation.load());
+}
 
 void ExecuteGuest(ThreadState* state) {
   CHECK(state);
@@ -35,6 +50,9 @@ void ExecuteGuest(ThreadState* state) {
 
   TranslationCache* cache = TranslationCache::GetInstance();
 
+  const uint64_t parent = JitEpoch(thread).load();
+  const bool nested = parent && JitNested(thread).load(std::memory_order_relaxed);
+  if (parent) JitNested(thread).store(true, std::memory_order_relaxed);
   for (;;) {
     auto pc = GetInsnAddr(GetCPUState(*state));
 
@@ -49,8 +67,13 @@ void ExecuteGuest(ThreadState* state) {
       }
     }
 
+    // Pin before a callable slot read. Direct chains and recovery stay
+    // pinned until return or an explicit handoff to a permanent stub.
+    if (!parent) JitEpoch(thread).store(jit_retire::generation.load());
     auto code = cache->GetHostCodePtr(pc)->load();
     if (code == kEntryStop) {
+      if (!parent) JitEpoch(thread).store(0, std::memory_order_release);
+      if (parent) JitNested(thread).store(nested, std::memory_order_relaxed);
       break;
     }
 
@@ -60,6 +83,7 @@ void ExecuteGuest(ThreadState* state) {
 
     // ATTENTION: this should be the only place to run translated code!
     berberis_RunGeneratedCode(state, AsHostCode(code));
+    if (!parent) JitEpoch(thread).store(0, std::memory_order_release);
   }
 }
 

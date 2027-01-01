@@ -20,6 +20,11 @@
 #include "berberis/base/config.h"
 #include "berberis/guest_state/guest_state.h"
 
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+#include "berberis/kernel_api/run_guest_syscall.h"
+#include "berberis/runtime_primitives/jit_retire.h"
+#endif
+
 // Perform all the steps needed to exit generated code except return, which is
 // up to the users of this macro. The users of this macro may choose to perform
 // a sibling call as necessary.
@@ -189,6 +194,21 @@ extern "C" [[gnu::naked]] [[gnu::noinline]] void berberis_entry_Interpret() {
   // clang-format on
 }
 
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+// SVC ends the region. Leave its frame before dropping the reader, so
+// blocking, callbacks and signal delivery cannot return to a recycled PC.
+[[gnu::used, gnu::visibility("hidden")]] void berberis_HandleLiveSyscall(ThreadState* state) {
+  const GuestAddr pc = state->cpu.insn_addr;
+  jit_retire::Park(state);
+  RunGuestSyscall(state);
+  state->cpu.insn_addr = pc + 4;
+  // ExecuteGuest handles pending signals and pins the next dispatch.
+}
+[[gnu::naked, gnu::noinline, gnu::visibility("hidden")]] void berberis_entry_LiveSyscall() {
+  END_GENERATED_CODE("jmp berberis_HandleLiveSyscall");
+}
+#endif
+
 [[gnu::naked]] [[gnu::noinline]] void berberis_entry_ExitGeneratedCode() {
   END_GENERATED_CODE("ret");
 }
@@ -216,18 +236,15 @@ extern "C" [[gnu::naked]] [[gnu::noinline]] void berberis_entry_Interpret() {
 }
 
 [[gnu::naked]] [[gnu::noinline]] void berberis_entry_Translating() {
-  // TODO(b/232598137): Run interpreter while translation is in progress.
-  END_GENERATED_CODE("ret");
+  END_GENERATED_CODE("jmp berberis_WaitForPublication");
 }
 
 [[gnu::naked]] [[gnu::noinline]] void berberis_entry_Invalidating() {
-  // TODO(b/232598137): maybe call sched_yield() here.
-  END_GENERATED_CODE("ret");
+  END_GENERATED_CODE("jmp berberis_WaitForPublication");
 }
 
 [[gnu::naked]] [[gnu::noinline]] void berberis_entry_Wrapping() {
-  // TODO(b/232598137): maybe call sched_yield() here.
-  END_GENERATED_CODE("ret");
+  END_GENERATED_CODE("jmp berberis_WaitForPublication");
 }
 
 [[gnu::naked]] [[gnu::noinline]] void berberis_entry_HandleLiteCounterThresholdReached() {

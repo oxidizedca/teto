@@ -20,6 +20,7 @@
 
 #include "berberis/base/checks.h"
 #include "berberis/base/tracing.h"
+#include "berberis/guest_os_primitives/guest_map_shadow.h"
 #include "berberis/guest_os_primitives/scoped_pending_signals.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state_opaque.h"
@@ -42,6 +43,14 @@ void SetHandleNoExecHook(HandleNoExecHook hook) {
 extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleNoExec(
     ThreadState* state) {
   CHECK(state);
+  // This common runtime is built separately from the ARM64 translator.
+  // A negative entry may outlive a permission change. Recheck the ARM64
+  // instruction before enabling immediate signals or raising a guest fault.
+  const GuestAddr pc = GetInsnAddr(GetCPUState(*state));
+  if (GuestMapShadow::GetInstance()->IsExecutable(pc, 4)) {
+    InvalidateGuestRange(pc, pc + 4);
+    return;
+  }
   // We are about to raise SIGSEGV. Let guest handler (if any) run immediately.
   // It's safe since guest state is synchronized here. More context at b/143786256.
   ScopedPendingSignalsDisabler disable_pending_signals(GetGuestThread(*state));

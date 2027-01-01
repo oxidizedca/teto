@@ -25,6 +25,7 @@
 #include "berberis/base/checks.h"
 #include "berberis/base/struct_check.h"
 #include "berberis/guest_os_primitives/guest_signal.h"  // Guest_sigset_t
+#include "berberis/guest_state/arm64_fp_control.h"
 #include "berberis/guest_state/guest_state.h"
 
 namespace berberis {
@@ -92,6 +93,9 @@ class GuestContext {
       memcpy(cpu->v, fpsimd->vregs, sizeof(fpsimd->vregs));
       cpu->emulated_fpsr = fpsimd->fpsr;
       cpu->cached_fpcr = fpsimd->fpcr;
+#if defined(__x86_64__)
+      arm64_fp::Control::Read().Enter(cpu->cached_fpcr, true);
+#endif
     }
   }
 

@@ -47,6 +47,10 @@ void GuestMapShadowResetExecutableCounts();
 
 class GuestMapShadow {
  public:
+  // Serialize guest VMA changes and shadow publication, including address
+  // reuse by mmap after another thread has released a source with mremap.
+  static std::mutex& MappingMutex();
+  friend class GuestExecRevocation;
   GuestMapShadow();
   ~GuestMapShadow();
 
@@ -74,6 +78,7 @@ class GuestMapShadow {
  private:
   [[nodiscard]] bool IsExecAddr(GuestAddr addr) const;
   bool SetExecAddr(GuestAddr addr, int set);
+  bool batch_pages_ = false;
   void CopyExecutable(GuestAddr from, size_t from_size, GuestAddr to, size_t to_size);
 
   uint8_t* shadow_;
