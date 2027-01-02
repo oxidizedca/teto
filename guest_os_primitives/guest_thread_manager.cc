@@ -20,7 +20,7 @@
 
 #include "berberis/base/checks.h"
 #include "berberis/base/tracing.h"
-#include "berberis/guest_os_primitives/anon_pool.h"
+#include "berberis/guest_os_primitives/memory_observer.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
 #include "berberis/runtime_primitives/hot_profile.h"
 #include "berberis/guest_os_primitives/guest_thread.h"
@@ -61,6 +61,7 @@ GuestThreadExitListenerFn RegisterGuestThreadExitListener(GuestThreadExitListene
 
 // Not thread safe, not async signals safe!
 void InitGuestThreadManager() {
+  memory_observer::Initialize();
   jit_retire::oldest_reader.store(+[](uint64_t request, unsigned* requested) {
     // A signal handler also looks up the current guest in this registry.
     ScopedSignalBlocker block;
@@ -73,18 +74,18 @@ void InitGuestThreadManager() {
                     hot_profile::Stop();
                     GuestMapShadow::MappingMutex().lock();
                     TranslationCache::GetInstance()->PrepareFork();
-                    anon_pool::ForkPrepare();
+                    memory_observer::ForkPrepare();
                     jit_retire::PrepareFork();
                   },
                   [] {
                     jit_retire::FinishFork();
-                    anon_pool::reservations::AfterFork(false);
+                    memory_observer::AfterFork(false);
                     TranslationCache::GetInstance()->FinishFork(false);
                     GuestMapShadow::MappingMutex().unlock();
                   },
                   [] {
                     jit_retire::FinishFork();
-                    anon_pool::reservations::AfterFork(true);
+                    memory_observer::AfterFork(true);
                     TranslationCache::GetInstance()->FinishFork(true);
                     GuestMapShadow::MappingMutex().unlock();
                   }));

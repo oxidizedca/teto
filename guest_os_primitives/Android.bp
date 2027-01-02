@@ -62,6 +62,7 @@ filegroup {
     name: "libberberis_guest_os_primitives_common_srcs",
     srcs: [
         "guest_map_shadow.cc",
+        "memory_observer.cc",
         "guest_signal_action.cc",
         "guest_signal_handling.cc",
         "guest_thread.cc",

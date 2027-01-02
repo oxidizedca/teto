@@ -1,0 +1,237 @@
+{
+ "art/libnativebridge": [
+  "https://android.googlesource.com/platform/art/+archive/b753cf97923c3695338d21466fa14c57b480a59a/libnativebridge.tar.gz",
+  "dfe94e4c8f3f6fc8baed767e0bb51171003e712f0619af57a0ee8a0fd4163a5d",
+  "art-libnativebridge.tar.gz"
+ ],
+ "art/libnativeloader/include": [
+  "https://android.googlesource.com/platform/art/+archive/b753cf97923c3695338d21466fa14c57b480a59a/libnativeloader/include.tar.gz",
+  "64f97b33efec4f5084db79b1b333d6720a55f774979eb9de4f36290d7e0d32d8",
+  "art-libnativeloader-include.tar.gz"
+ ],
+ "bionic/libc/arch-arm64": [
+  "https://android.googlesource.com/platform/bionic/+archive/06356e41c5ed7b12220b24c05ba4fdb873b126a7/libc/arch-arm64.tar.gz",
+  "0872482caf2011ace5113e30636d424697c35992a212b766909c08c0f107c195",
+  "bionic-libc-arch-arm64.tar.gz"
+ ],
+ "bionic/libc/arch-common": [
+  "https://android.googlesource.com/platform/bionic/+archive/06356e41c5ed7b12220b24c05ba4fdb873b126a7/libc/arch-common.tar.gz",
+  "cbfa2a11942e19ec32c54decd317d3a5b70697d5bdce62c8914c62bff9ed8f44",
+  "bionic-libc-arch-common.tar.gz"
+ ],
+ "bionic/libc/arch-x86_64": [
+  "https://android.googlesource.com/platform/bionic/+archive/06356e41c5ed7b12220b24c05ba4fdb873b126a7/libc/arch-x86_64.tar.gz",
+  "82428bc5141cf7742d5daa13493ab9eb1cd5ce6a1b7ce06cf0e51320a9c69fd1",
+  "bionic-libc-arch-x86_64.tar.gz"
+ ],
+ "bionic/libc/async_safe/include": [
+  "https://android.googlesource.com/platform/bionic/+archive/06356e41c5ed7b12220b24c05ba4fdb873b126a7/libc/async_safe/include.tar.gz",
+  "6741b174886df4e6a0b11bdadfa4f12a12715ffe1774e4c127a4458bd8428385",
+  "bionic-libc-async_safe-include.tar.gz"
+ ],
+ "bionic/libc/bionic": [
+  "https://android.googlesource.com/platform/bionic/+archive/06356e41c5ed7b12220b24c05ba4fdb873b126a7/libc/bionic.tar.gz",
+  "961b590c6be2d370c16adc655be987af55a51a6206684db940311e77babcbe32",
+  "bionic-libc-bionic.tar.gz"
+ ],
+ "bionic/libc/dns/include": [
+  "https://android.googlesource.com/platform/bionic/+archive/06356e41c5ed7b12220b24c05ba4fdb873b126a7/libc/dns/include.tar.gz",
+  "8f6f52dd926750ba5ac1ec34a9f3f12c5e83a3a66265ce8d1efd9edd53f85310",
+  "bionic-libc-dns-include.tar.gz"
+ ],
+ "bionic/libc/include": [
+  "https://android.googlesource.com/platform/bionic/+archive/06356e41c5ed7b12220b24c05ba4fdb873b126a7/libc/include.tar.gz",
+  "deef85e83e1e0d197e430a917870f5b9ee0451d23a11fbedd89d77c15bde1b81",
+  "bionic-libc-include.tar.gz"
+ ],
+ "bionic/libc/kernel/android": [
+  "https://android.googlesource.com/platform/bionic/+archive/06356e41c5ed7b12220b24c05ba4fdb873b126a7/libc/kernel/android.tar.gz",
+  "345b70cf9db445de67c37b418d8809c7dbbf51b46205633e71ce52cea5bc1b31",
+  "bionic-libc-kernel-android.tar.gz"
+ ],
+ "bionic/libc/kernel/tools": [
+  "https://android.googlesource.com/platform/bionic/+archive/06356e41c5ed7b12220b24c05ba4fdb873b126a7/libc/kernel/tools.tar.gz",
+  "f751a2eaf1240f5d86428369f7b3e435de5f0b84709cc45ec1d73441374ca3f0",
+  "bionic-libc-kernel-tools.tar.gz"
+ ],
+ "bionic/libc/kernel/uapi": [
+  "https://android.googlesource.com/platform/bionic/+archive/06356e41c5ed7b12220b24c05ba4fdb873b126a7/libc/kernel/uapi.tar.gz",
+  "9f1fc5719433bb6845f43ad59959523cd30bacbff6cc5b9ae8e2362c732b6f15",
+  "bionic-libc-kernel-uapi.tar.gz"
+ ],
+ "bionic/libc/platform": [
+  "https://android.googlesource.com/platform/bionic/+archive/06356e41c5ed7b12220b24c05ba4fdb873b126a7/libc/platform.tar.gz",
+  "8867a3d2daca5abe110642695f3bc3957565d138ee4ff09e1bdc110e719605a5",
+  "bionic-libc-platform.tar.gz"
+ ],
+ "bionic/libc/private": [
+  "https://android.googlesource.com/platform/bionic/+archive/06356e41c5ed7b12220b24c05ba4fdb873b126a7/libc/private.tar.gz",
+  "7d21d546cedd9be63a13ffd709b17f2bf354c7ed906743172d22a647b0d39edf",
+  "bionic-libc-private.tar.gz"
+ ],
+ "bionic/libc/tzcode": [
+  "https://android.googlesource.com/platform/bionic/+archive/06356e41c5ed7b12220b24c05ba4fdb873b126a7/libc/tzcode.tar.gz",
+  "63a6420a962810a7a5aea231376a14d3d891c0da69407ca58a7d31c283c554dd",
+  "bionic-libc-tzcode.tar.gz"
+ ],
+ "external/abseil-cpp/absl": [
+  "https://android.googlesource.com/platform/external/abseil-cpp/+archive/474258796bcf112de75a1f89d022ba80b6d0b746/absl.tar.gz",
+  "976d77156adc5208201ee78090a3233970fd98061b1d9b1e9023083fc84fbb1b",
+  "external-abseil-cpp-absl.tar.gz"
+ ],
+ "external/fmtlib/include": [
+  "https://android.googlesource.com/platform/external/fmtlib/+archive/e3bef0ad2e9d4ea38ba3b4b2b59e0514f7025fed/include.tar.gz",
+  "accb608f4dfa06472ae6bc3a9860a4ce55c417dde3c8112e77fdc2603eae9d1c",
+  "external-fmtlib-include.tar.gz"
+ ],
+ "external/googletest": [
+  "https://android.googlesource.com/platform/external/googletest/+archive/9bcfc87429e9a9e02ccf2b8424b748f05c4842a5.tar.gz",
+  "4100cdcebd61d2099e9b02b0375c2eea2c7cbd6ea7d455920d695ceb0c7258e7",
+  "external-googletest-.tar.gz"
+ ],
+ "external/googletest/googletest/include": [
+  "https://android.googlesource.com/platform/external/googletest/+archive/9bcfc87429e9a9e02ccf2b8424b748f05c4842a5/googletest/include.tar.gz",
+  "3a2ebd413a3056a3f5486af3185d309118c10e0e4d76c0e2f103522019cf477f",
+  "external-googletest-googletest-include.tar.gz"
+ ],
+ "external/zlib": [
+  "https://android.googlesource.com/platform/external/zlib/+archive/8731e6760935ad5289fd64c37d28155a0fa289e3.tar.gz",
+  "7baa55c61a7330dfcc2b5e394102bffc8912454a5973b3afa57d331688a6718f",
+  "external-zlib-.tar.gz"
+ ],
+ "frameworks/libs/native_bridge_support": [
+  "https://android.googlesource.com/platform/frameworks/libs/native_bridge_support/+archive/3d6ed1bcc2f0be54f92cf40458253647e8891176.tar.gz",
+  "a7dca4eb9ddfc8723e139b67f247b0432d3df58970a2ba472d3ff1ae9a395dfc",
+  "frameworks-libs-native_bridge_support-.tar.gz"
+ ],
+ "frameworks/native/include/android": [
+  "https://android.googlesource.com/platform/frameworks/native/+archive/ae266dcb706d083868578cfedce381ef44488a07/include/android.tar.gz",
+  "cea22c9e65353ae8b6f338ecb4267054eb9556cd5043e0c50e3cb901816025d4",
+  "frameworks-native-include-android.tar.gz"
+ ],
+ "frameworks/native/libs/arect/include": [
+  "https://android.googlesource.com/platform/frameworks/native/+archive/ae266dcb706d083868578cfedce381ef44488a07/libs/arect/include.tar.gz",
+  "291db7d55b33d394d8e6746216f4f0ca57f84618b3bf0f5667370be8d85326b2",
+  "frameworks-native-libs-arect-include.tar.gz"
+ ],
+ "frameworks/native/libs/nativewindow/include": [
+  "https://android.googlesource.com/platform/frameworks/native/+archive/ae266dcb706d083868578cfedce381ef44488a07/libs/nativewindow/include.tar.gz",
+  "db6efb357d051de17e90d031e6957d89b30e40d841195356f972425712f9513b",
+  "frameworks-native-libs-nativewindow-include.tar.gz"
+ ],
+ "frameworks/native/opengl/include": [
+  "https://android.googlesource.com/platform/frameworks/native/+archive/ae266dcb706d083868578cfedce381ef44488a07/opengl/include.tar.gz",
+  "1af8802a5aff08a4bf72a1553deb977972cd072e378697b3033ac8f0f483c27a",
+  "frameworks-native-opengl-include.tar.gz"
+ ],
+ "frameworks/native/vulkan/include": [
+  "https://android.googlesource.com/platform/frameworks/native/+archive/ae266dcb706d083868578cfedce381ef44488a07/vulkan/include.tar.gz",
+  "9edf1c81b2707d86fd4abd2cddec509da91f7016eb0fe28de3155d7ae23c5216",
+  "frameworks-native-vulkan-include.tar.gz"
+ ],
+ "libnativehelper/header_only_include": [
+  "https://android.googlesource.com/platform/libnativehelper/+archive/5b63a7e308ca88c5c4a2a74dfda9c73ed17cfebb/header_only_include.tar.gz",
+  "c9ca70b3a24fc68c3c637994da0dbb744f7b787af711f618793480fb88a6dbeb",
+  "libnativehelper-header_only_include.tar.gz"
+ ],
+ "libnativehelper/include": [
+  "https://android.googlesource.com/platform/libnativehelper/+archive/5b63a7e308ca88c5c4a2a74dfda9c73ed17cfebb/include.tar.gz",
+  "051aa7bdd57adbbe48b05fc157047db28e52aece0cf05a4cfb0344425174aa04",
+  "libnativehelper-include.tar.gz"
+ ],
+ "libnativehelper/include_jni": [
+  "https://android.googlesource.com/platform/libnativehelper/+archive/5b63a7e308ca88c5c4a2a74dfda9c73ed17cfebb/include_jni.tar.gz",
+  "35686557668f3cd9cb56772f9f53cb3121336f5e5fca9f3bccf84cccfa72dbca",
+  "libnativehelper-include_jni.tar.gz"
+ ],
+ "libnativehelper/include_platform": [
+  "https://android.googlesource.com/platform/libnativehelper/+archive/5b63a7e308ca88c5c4a2a74dfda9c73ed17cfebb/include_platform.tar.gz",
+  "5db98965f36e297eae880735baa5b5d6a445787ac4aea95c7214f9e1d36c9cab",
+  "libnativehelper-include_platform.tar.gz"
+ ],
+ "prebuilts/clang/host/linux-x86/clang-r584948b/android_libc++/platform/aarch64/include": [
+  "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/29182889399818f97baa65ea238c80e8117981eb/clang-r584948b/android_libc++/platform/aarch64/include.tar.gz",
+  "f68f9a0d2f0b27ff0d6096cfb10da09366ed74ba3650cc3b04724fa3da81aa76",
+  "prebuilts-clang-host-linux-x86-clang-r584948b-android_libc++-platform-aarch64-include.tar.gz"
+ ],
+ "prebuilts/clang/host/linux-x86/clang-r584948b/android_libc++/platform/x86_64/include": [
+  "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/29182889399818f97baa65ea238c80e8117981eb/clang-r584948b/android_libc++/platform/x86_64/include.tar.gz",
+  "0e1e80267ae98d1d5454a948fe79c3c3816596d8bd755caf6950fdc6a309ddc4",
+  "prebuilts-clang-host-linux-x86-clang-r584948b-android_libc++-platform-x86_64-include.tar.gz"
+ ],
+ "prebuilts/clang/host/linux-x86/clang-r584948b/include/c++/v1": [
+  "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/29182889399818f97baa65ea238c80e8117981eb/clang-r584948b/include/c++/v1.tar.gz",
+  "c1063c3e34fbe392d97cacde7cf5a1b3ef6e51c0514684c33fd4647a692cf241",
+  "prebuilts-clang-host-linux-x86-clang-r584948b-include-c++-v1.tar.gz"
+ ],
+ "prebuilts/clang/host/linux-x86/clang-r584948b/lib/clang/22/include": [
+  "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/29182889399818f97baa65ea238c80e8117981eb/clang-r584948b/lib/clang/22/include.tar.gz",
+  "54155fd83d053e35cc47fc02d79f8cee173a877acd0cc3503b3b19b92fbd6c49",
+  "prebuilts-clang-host-linux-x86-clang-r584948b-lib-clang-22-include.tar.gz"
+ ],
+ "prebuilts/clang/host/linux-x86/clang-r584948b/lib/clang/22/lib/linux": [
+  "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/29182889399818f97baa65ea238c80e8117981eb/clang-r584948b/lib/clang/22/lib/linux.tar.gz",
+  "12fc4388399bdfcc3fbd43fe111e8eb6fae08fca287ab5d112d47d18dba56e89",
+  "prebuilts-clang-host-linux-x86-clang-r584948b-lib-clang-22-lib-linux.tar.gz"
+ ],
+ "system/core/libcutils/include": [
+  "https://android.googlesource.com/platform/system/core/+archive/545d2487e38192a2ce25040897ced877cf6b4f53/libcutils/include.tar.gz",
+  "7c28d7f7cd50b26498e145a4f9da1cc8868583da082624cbfba5f4c3d7856197",
+  "system-core-libcutils-include.tar.gz"
+ ],
+ "system/core/libprocessgroup/include": [
+  "https://android.googlesource.com/platform/system/core/+archive/545d2487e38192a2ce25040897ced877cf6b4f53/libprocessgroup/include.tar.gz",
+  "fa2c45538fd9ada329e1bb426ec6ac187ebac351f9ce707fb716c3a6b8301486",
+  "system-core-libprocessgroup-include.tar.gz"
+ ],
+ "system/core/libsystem/include": [
+  "https://android.googlesource.com/platform/system/core/+archive/545d2487e38192a2ce25040897ced877cf6b4f53/libsystem/include.tar.gz",
+  "dd01c9783cf83b7d293b84a78228471ee5b248b4ce0c5664d90b1c28c50b5b0b",
+  "system-core-libsystem-include.tar.gz"
+ ],
+ "system/core/libutils/binder/include": [
+  "https://android.googlesource.com/platform/system/core/+archive/545d2487e38192a2ce25040897ced877cf6b4f53/libutils/binder/include.tar.gz",
+  "0f2d7bebf91d8174f01417bc19aea820a0dc8ca6aba4831b01079ad28cce6767",
+  "system-core-libutils-binder-include.tar.gz"
+ ],
+ "system/core/libutils/include": [
+  "https://android.googlesource.com/platform/system/core/+archive/545d2487e38192a2ce25040897ced877cf6b4f53/libutils/include.tar.gz",
+  "d065cb6df756aba5155d5ff8292bd99e0e2b0919afe949147c57b176ed7efe28",
+  "system-core-libutils-include.tar.gz"
+ ],
+ "system/libbase": [
+  "https://android.googlesource.com/platform/system/libbase/+archive/fef4173e19d97cd4b4fc09a06bccbf800d0d3937.tar.gz",
+  "7663cf0a3129dbacf4d43b65e0221e96ee0f0000330a197151dccef6a4ab3967",
+  "system-libbase-.tar.gz"
+ ],
+ "system/libbase/include": [
+  "https://android.googlesource.com/platform/system/libbase/+archive/fef4173e19d97cd4b4fc09a06bccbf800d0d3937/include.tar.gz",
+  "d19fd2a64eaaa174953ed10a120b3a7a441d301e57a30f59d4ec70627ff236b3",
+  "system-libbase-include.tar.gz"
+ ],
+ "system/libprocinfo": [
+  "https://android.googlesource.com/platform/system/libprocinfo/+archive/b58259e79c58deb1132e11d74ea90a2dc441d84f.tar.gz",
+  "8f2a70696386e84851cc102c95c612f575b4554dae11334e0f4172cd56773cb8",
+  "system-libprocinfo-.tar.gz"
+ ],
+ "system/libprocinfo/include": [
+  "https://android.googlesource.com/platform/system/libprocinfo/+archive/b58259e79c58deb1132e11d74ea90a2dc441d84f/include.tar.gz",
+  "4f4d569bc7e17340c8b0630fb0faa424fcd0fd8d666bd003a2645500ddb95586",
+  "system-libprocinfo-include.tar.gz"
+ ],
+ "system/libziparchive": [
+  "https://android.googlesource.com/platform/system/libziparchive/+archive/bdd41f9c99400f241363b035eb64ad3d5f063c82.tar.gz",
+  "bc1925b514fc1d29625571fa6e6601156cd1602baacb51eb4b405ddb59f2916c",
+  "system-libziparchive-.tar.gz"
+ ],
+ "system/libziparchive/include": [
+  "https://android.googlesource.com/platform/system/libziparchive/+archive/bdd41f9c99400f241363b035eb64ad3d5f063c82/include.tar.gz",
+  "3e88e9efdfe33432b35fa27afcaf99bdf17e16d881bd19b25f0b81ebd67310c1",
+  "system-libziparchive-include.tar.gz"
+ ],
+ "system/logging/liblog/include": [
+  "https://android.googlesource.com/platform/system/logging/+archive/d35ba620451b28512f46ebb5421f783fd77968d5/liblog/include.tar.gz",
+  "2b1ab77a725eeecc1f3b64262533d62dca7e51ee1bee62a0c355e91d37cc62b4",
+  "system-logging-liblog-include.tar.gz"
+ ]
+}

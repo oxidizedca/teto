@@ -487,7 +487,7 @@
   // rounding); binary64's 53-bit mantissa holds (binary16 * binary16) +
   // binary16 exactly, so an FP32-only round-trip would double-round on
   // some inputs.
-  void FpDataProc3Lowering(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra,
+  void FpDataProc3(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra,
                    uint8_t ftype, bool o1, bool o0) {
     if (ftype != 0b00 && ftype != 0b01 && ftype != 0b11) {
       success_ = false;

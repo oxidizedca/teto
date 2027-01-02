@@ -13,7 +13,7 @@ It translates ARM64 Android native code while using Android's NativeBridge
 integration. The name is inspired by Kasane Teto; this is an independent
 software project and does not claim affiliation or endorsement.
 
-Our development branch is `droidloom`. Its changes include Android-compatible
+This fork develops on `custom`. The upstream `droidloom` branch provides Android-compatible
 memory reservations, FPCR rounding corrections, ARM64 breakpoint/ptrace support,
 and guest JNI function-table isolation. Compatibility remains experimental;
 passing tests and individual app launches do not establish complete ARM64
@@ -25,7 +25,27 @@ Existing `berberis_*` build targets, library filenames, symbols and properties
 remain unchanged for compatibility. The repository name does not change the
 Android source path `frameworks/libs/binary_translation`.
 
-## Builds
+## Standalone build
+
+On x86_64 Ubuntu 26.04 or WSL, run the following from the repository root.
+
+```bash
+./build.sh
+(cd out && sha256sum -c SHA256SUMS)
+```
+
+The build produces `out/libberberis_arm64.so` for Android 17 x86_64 hosts
+running ARM64 guest code. The [memory observer ABI](docs/memory-api.md)
+supports optional modules provided by the Android environment. The compiler, platform sources and matching Android
+link inputs live in `dependencies/`. See the [build guide](BUILD.md) for offline
+builds, local Android images and the ABI checks.
+
+For a configured Droidloom cell, run `./deploy.sh --check` and then
+`./deploy.sh --apply`. The [standalone installer](BUILD.md#deploy-to-droidloom)
+owns `/usr/lib/droidloom/teto/` and uses Droidloom's read-only Android file
+overrides. Run `./deploy.sh --uninstall` to return to the Android image core.
+
+## Upstream Droidloom builds
 
 Droidloom's release pipeline publishes each Teto commit it ships:
 **[Teto builds](https://denialwm.github.io/droidloom/teto/)**, newest first,

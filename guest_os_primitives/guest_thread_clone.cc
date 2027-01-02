@@ -23,7 +23,7 @@
 #include "berberis/base/checks.h"
 #include "berberis/base/tracing.h"
 #include "berberis/guest_os_primitives/guest_signal.h"
-#include "berberis/guest_os_primitives/anon_pool.h"
+#include "berberis/guest_os_primitives/memory_observer.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
 #include "berberis/runtime_primitives/hot_profile.h"
 #include "berberis/guest_os_primitives/guest_thread.h"
@@ -147,7 +147,7 @@ pid_t CloneGuestThread(GuestThread* thread,
       // A raw clone does not run pthread_atfork callbacks.
       std::lock_guard<std::mutex> mappings(GuestMapShadow::MappingMutex());
       TranslationCache::GetInstance()->PrepareFork();
-      anon_pool::ForkPrepare();
+      memory_observer::ForkPrepare();
       jit_retire::PrepareFork();
       auto* threads = GuestThreadMap::GetInstance();
       threads->LockForClone();
@@ -155,7 +155,7 @@ pid_t CloneGuestThread(GuestThread* thread,
       threads->UnlockAfterClone();
       jit_retire::FinishFork();
       // CLONE_FILES can be requested without sharing the address space.
-      anon_pool::reservations::AfterFork(pid == 0, (flags & CLONE_FILES) != 0);
+      memory_observer::AfterFork(pid == 0, (flags & CLONE_FILES) != 0);
       TranslationCache::GetInstance()->FinishFork(pid == 0);
     }
     if (pid == 0) {

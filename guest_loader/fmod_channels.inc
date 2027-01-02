@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Included only in the ARM64-to-x86_64 guest linker observer.
-#include <android/log.h>
-#include <sys/system_properties.h>
-
 #include <algorithm>
 #include <array>
 #include <cerrno>
-#include <cstdlib>
 #include <mutex>
 #include <string_view>
 
@@ -25,24 +21,7 @@ namespace berberis {
 namespace fmod_channels {
 namespace {
 
-constexpr int kDefault = 32;
-constexpr int kMaximum = 64;
-
-int Target() {
-  char value_text[PROP_VALUE_MAX]{};
-  const char* text = std::getenv("DROIDLOOM_FMOD_CHANNELS");
-  if (!text) {
-    __system_property_get("debug.dl.fmod.channels", value_text);
-    text = value_text;
-  }
-  if (!*text) return kDefault;
-  int value = 0;
-  for (; *text; ++text) {
-    if (*text < '0' || *text > '9') return kDefault;
-    value = std::min(kMaximum, value * 10 + *text - '0');
-  }
-  return value;
-}
+constexpr int kTargetChannels = 32;
 
 struct Api {
   GuestAddr initialize = 0;
@@ -75,25 +54,13 @@ int Invoke(GuestAddr fn, GuestAddr system, GuestAddr argument) {
 void Configure(const Api& api, const CPUState& cpu) {
   int limit = static_cast<int>(cpu.x[1]);
   if (!cpu.x[0] || limit <= 0) return;
-  int target = std::min(Target(), limit);
-  if (!target) return;
+  const int target = std::min(kTargetChannels, limit);
   GuestAddr core = cpu.x[0];
   if (api.get_core && (Invoke(api.get_core, cpu.x[0], ToGuestAddr(&core)) || !core)) return;
 
   int before = 0;
   if (Invoke(api.get_channels, core, ToGuestAddr(&before)) || before <= 0) return;
-  int result = 0;
-  if (before < target) result = Invoke(api.set_channels, core, target);
-
-  char trace[PROP_VALUE_MAX]{};
-  if (__system_property_get("debug.dl.fmod.trace", trace) == 1 && trace[0] == '1') {
-    int actual = -1;
-    int query = Invoke(api.get_channels, core, ToGuestAddr(&actual));
-    __android_log_print(ANDROID_LOG_INFO, "DLFmod",
-                        "%s logical=%d original=%d target=%d actual=%d set=%d read=%d",
-                        api.get_core ? "studio" : "core", limit, before, target, actual,
-                        result, query);
-  }
+  if (before < target) Invoke(api.set_channels, core, target);
 }
 
 void BeforeInit(ThreadState* state, const Api* binding) {

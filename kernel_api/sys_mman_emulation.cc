@@ -39,13 +39,13 @@
 #include "berberis/base/config_globals.h"
 #include "berberis/base/prctl_helpers.h"
 #include "berberis/base/tracing.h"
-#include "berberis/guest_os_primitives/anon_pool.h"
+#include "berberis/guest_os_primitives/memory_observer.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
 #include "berberis/guest_state/guest_addr.h"
 
 #include "berberis/runtime_primitives/hot_profile.h"
 #include "berberis/runtime_primitives/runtime_library.h"
-#include "anon_pool.inc"
+
 
 namespace berberis {
 
@@ -226,19 +226,16 @@ void* MmapForGuest(void* addr, size_t length, int prot, int flags, int fd, off64
   std::lock_guard<std::mutex> change(GuestMapShadow::MappingMutex());
   GuestExecRevocation replaced;
   if ((flags & MAP_FIXED) && !replaced.Prepare(addr, length)) return MAP_FAILED;
-  anon_pool::reservations::BeforeMap(addr, length, flags);
+  memory_observer::Operation event({TETO_MEMORY_MAP, prot, guest_flags, fd, addr, nullptr, length, 0, offset});
   void* result = mmap64(addr, length, ToHostProt(prot), flags, fd, offset);
   if (result == MAP_FAILED) {
+    event.Finish(false);
     replaced.CheckDestination();
     if (flags & MAP_FIXED) hot_profile::FailedReplacement(addr, length);
     return result;
   }
   replaced.Commit();
-  if (!(flags & MAP_FIXED)) {
-    anon_pool::reservations::Mapped(result, length, prot, flags, offset);
-    ScopedErrno saved;
-    anon_pool::DirectMapped(result, addr, length, prot, guest_flags, fd, offset);
-  }
+  event.Finish(true, result);
   // region digitalis - zero .bss partial pages for ELF segment mappings
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
   // When the guest linker mmaps a file-backed page for a LOAD segment that has
@@ -357,9 +354,9 @@ int MunmapForGuest(void* addr, size_t length) {
   std::lock_guard<std::mutex> change(GuestMapShadow::MappingMutex());
   GuestExecRevocation old;
   if (!old.Prepare(addr, length)) return -1;
-  anon_pool::reservations::CancelOverlap(addr, length);
+  memory_observer::Operation event({.op = TETO_MEMORY_UNMAP, .addr = addr, .length = length});
   int rc = munmap(addr, length);
-  anon_pool::reservations::AfterUnmap(addr, length, rc == 0);
+  event.Finish(rc == 0);
   if (rc == 0) {
     old.Commit();
     if (hot_profile::tracking.load(std::memory_order_relaxed)) hot_profile::Forget(addr, length);
@@ -396,7 +393,7 @@ int MprotectForGuest(void* addr, size_t length, int prot) {
   };
   if (!exec && !old.Prepare(addr, length)) return -1;
   if (live && (prot & PROT_WRITE)) invalidate();
-  const auto transition = anon_pool::reservations::BeforeProtect(addr, length, prot);
+  memory_observer::Operation event({.op = TETO_MEMORY_PROTECT, .value = prot, .addr = addr, .length = length});
   int rc = mprotect(addr, length, ToHostProt(prot));
   if (rc == 0) {
     old.Commit();
@@ -405,8 +402,9 @@ int MprotectForGuest(void* addr, size_t length, int prot) {
     if (hot_profile::tracking.load(std::memory_order_relaxed))
       hot_profile::ProtectSucceeded(addr, length, prot);
     if ((prot & PROT_EXEC) && length) UpdateGuestProt(prot, addr, length);
-    transition.Commit(addr, length);
+    event.Finish(true);
   } else {
+    event.Finish(false);
     if (!(prot & PROT_EXEC)) old.CheckProtection(addr, length, prot);
     hot_profile::FailedProtection(addr, length, prot);
   }
@@ -441,10 +439,12 @@ void* MremapForGuest(void* old_addr, size_t old_size, size_t new_size, int flags
   const bool source_exec = keep_source && shadow->IsExecutable(ToGuestAddr(old_addr), 1);
   GuestExecRevocation replaced;
   if ((flags & MREMAP_FIXED) && !replaced.Prepare(new_addr, new_size)) return MAP_FAILED;
-  anon_pool::reservations::BeforeRemap(old_addr, old_size, new_size, flags, new_addr);
+  memory_observer::Operation event({.op = TETO_MEMORY_REMAP, .flags = flags, .addr = old_addr,
+                                    .destination = new_addr, .length = old_size, .new_length = new_size});
   void* result = mremap(old_addr, old_size, new_size, flags, new_addr);
 
   if (result == MAP_FAILED) {
+    event.Finish(false);
     replaced.CheckDestination();
     if (flags & MREMAP_FIXED) {
       hot_profile::FailedReplacement(new_addr, new_size);
@@ -453,7 +453,7 @@ void* MremapForGuest(void* old_addr, size_t old_size, size_t new_size, int flags
     return result;
   }
   replaced.Commit();
-  if (!(flags & MREMAP_FIXED)) anon_pool::reservations::Forget(result, new_size);
+  event.Finish(true, result);
   if (hot_profile::tracking.load(std::memory_order_relaxed))
     hot_profile::RemapSucceeded(old_addr, old_size, result, new_size, flags);
   if (old_size == 0) {

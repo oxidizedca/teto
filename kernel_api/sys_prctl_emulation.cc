@@ -27,7 +27,7 @@
 
 #include "art_heap_name.h"
 #include "berberis/base/scoped_errno.h"
-#include "berberis/guest_os_primitives/anon_pool.h"
+#include "berberis/guest_os_primitives/memory_observer.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
 
 #include "berberis/base/bit_util.h"
@@ -55,8 +55,11 @@ int PrctlForGuest(int option,
       errno = error;
       return -1;
     }
-    anon_pool::reservations::Forget(reinterpret_cast<void*>(arg3), arg4);
-    return prctl(option, arg2, arg3, arg4, arg5);
+    memory_observer::Operation event({.op = TETO_MEMORY_NAME,
+                                      .addr = reinterpret_cast<void*>(arg3), .length = arg4});
+    int rc = prctl(option, arg2, arg3, arg4, arg5);
+    event.Finish(rc == 0);
+    return rc;
   }
   if (option == PR_SET_SECCOMP && arg2 == SECCOMP_MODE_FILTER) {
     auto prog = bit_cast<struct sock_fprog*>(arg3);

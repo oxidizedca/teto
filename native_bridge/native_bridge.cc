@@ -43,8 +43,14 @@
 // arm64-only.
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
 #include <android/fdsan.h>
+#include <android-base/unique_fd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "arm64/digitalis_app_support.h"
+#include "arm64/guest_public_libraries.h"
+#include "berberis/base/scoped_errno.h"
 #endif
 // endregion
 
@@ -117,6 +123,27 @@ using GuestAddr = berberis::GuestAddr;
 // Treble uses "sphal" name for the vendor namespace.
 constexpr const char* kVendorNamespaceName = "sphal";
 
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+namespace guest_libs = berberis::guest_public_libraries;
+
+guest_libs::Libraries ReadGuestPublicLibraries() {
+  berberis::ScopedErrno saved;
+  constexpr char kPath[] = "/system_ext/bin/teto-guest/guest-public-libraries.txt";
+  android::base::unique_fd fd(
+      TEMP_FAILURE_RETRY(open(kPath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)));
+  struct stat st {};
+  if (fd.get() < 0 || fstat(fd.get(), &st) != 0 || !S_ISREG(st.st_mode) ||
+      st.st_uid != 0 || (st.st_mode & 022) || st.st_size <= 0 ||
+      static_cast<uint64_t>(st.st_size) > guest_libs::kMaxBytes) {
+    return {};
+  }
+  char data[guest_libs::kMaxBytes + 1];
+  auto size = TEMP_FAILURE_RETRY(read(fd.get(), data, sizeof(data)));
+  if (size != st.st_size) return {};
+  return guest_libs::Parse(std::string_view(data, size));
+}
+#endif
+
 class NdktNativeBridge {
  public:
   NdktNativeBridge();
@@ -150,6 +177,9 @@ class NdktNativeBridge {
   void AddHostLibrary(void* handle);
 
   berberis::GuestLoader* guest_loader_;
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  guest_libs::Libraries guest_public_libraries_;
+#endif
 
   mutable std::mutex host_libraries_lock_;
   std::set<void*> host_libraries_;
@@ -164,6 +194,9 @@ NdktNativeBridge::NdktNativeBridge() : guest_loader_(nullptr) {}
 NdktNativeBridge::~NdktNativeBridge() {}
 
 bool NdktNativeBridge::Initialize(std::string* error_msg) {
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  guest_public_libraries_ = ReadGuestPublicLibraries();
+#endif
   guest_loader_ = berberis::GuestLoader::StartAppProcessInNewThread(error_msg);
   berberis::RegisterKnownGuestFunctionWrapper("ANativeActivity_onCreate",
                                               berberis::WrapGuestNativeActivityOnCreate);
@@ -404,16 +437,10 @@ bool NdktNativeBridge::LinkNamespaces(native_bridge_namespace_t* from,
     guest_shared_libs = shared_libs_sonames;
     guest_shared_libs += ":linux-vdso.so.1";
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
-    // Droidloom ships a separate ARM64 ART helper. Expose just its soname
-    // through the existing guest system link. Keep private dependencies in
-    // the system namespace and the host namespace's original allowlist.
-    const std::string public_libs = ":" + guest_shared_libs + ":";
-    if (public_libs.find(":libc.so:") != std::string::npos &&
-        public_libs.find(":libdl.so:") != std::string::npos &&
-        public_libs.find(":libnativebridge.so:") == std::string::npos &&
-        to->guest_namespace != nullptr &&
+    // Only extend the guest system link. Keep the host list and search paths unchanged.
+    if (!guest_public_libraries_.empty() && to->guest_namespace != nullptr &&
         to->guest_namespace == guest_loader_->GetExportedNamespace("default")) {
-      guest_shared_libs += ":libnativebridge.so";
+      guest_libs::Extend(guest_public_libraries_, guest_shared_libs);
     }
 #endif
   } else {

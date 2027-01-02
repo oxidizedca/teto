@@ -19,7 +19,6 @@
 #ifndef BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_H_
 #define BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_H_
 
-#include "berberis/guest_state/strict_scalar_nan.h"
 #include <array>
 #include <bit>
 #include <bitset>
@@ -340,14 +339,6 @@ class LiteTranslator {
   // Unsupported instructions set success_ = false for interpreter fallback.
   //
 
-  void FpDataProc3(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra,
-                   uint8_t ftype, bool o1, bool o0) {
-    const bool strict = ftype <= 1 && StrictScalarNaN();
-    if (strict) FpNaNGuardSources({rn, rm, ra}, ftype == 1, 1);
-    FpDataProc3Lowering(rd, rn, rm, ra, ftype, o1, o0);
-    if (strict) FpNaNGuardResult(rd, ftype == 1);
-  }
-
   // FP instructions: the lowerings, wrapped in the NaN guards (see FpNaNGuardSources).
   // Lanes per source: scalar 1, vector by Q and the element size.
   static int FpLanes(bool q, bool is_double) { return q ? (is_double ? 2 : 4) : (is_double ? 1 : 2); }
@@ -360,10 +351,8 @@ class LiteTranslator {
     if (args.opcode >= 0b0100 && args.opcode <= 0b0111) {  // FMAX, FMIN, FMAXNM, FMINNM
       FpNaNGuardSources({args.rn, args.rm}, args.ftype == 0b01, 1);
     }
-    const bool strict = args.opcode <= 3 && StrictScalarNaN();
-    if (strict) FpNaNGuardSources({args.rn, args.rm}, args.ftype == 1, 1);
     FpDataProc2Lowering(args);
-    if (strict || args.opcode == 1) FpNaNGuardResult(args.rd, args.ftype == 1);
+    if (args.opcode == 1) FpNaNGuardResult(args.rd, args.ftype == 1);
   }
   void AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args) {
     using O = Decoder::AdvSimdThreeSameOpcode;

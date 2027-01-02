@@ -42,7 +42,7 @@
 #include "berberis/kernel_api/runtime_bridge.h"
 #include "berberis/kernel_api/syscall_emulation_common.h"
 
-#include "berberis/guest_os_primitives/anon_pool.h"
+#include "berberis/guest_os_primitives/memory_observer.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
 #include "berberis/guest_os_primitives/scoped_pending_signals.h"
 #include "berberis/runtime_primitives/runtime_library.h"
@@ -348,11 +348,11 @@ void RunGuestSyscall(ThreadState* state) {
     mapping_signals.emplace(state->thread);
   }
 
-  anon_pool::reservations::Transition transition;
-  if (advice && anon_pool::reservations::Supported()) {
+  std::optional<memory_observer::Operation> event;
+  if (advice && memory_observer::Available()) {
     advice_lock.emplace(GuestMapShadow::MappingMutex());
-    transition = anon_pool::reservations::BeforeAdvice(
-        reinterpret_cast<void*>(state->cpu.x[0]), state->cpu.x[1], static_cast<int>(state->cpu.x[2]));
+    event.emplace(TetoMemoryEvent{.op = TETO_MEMORY_ADVISE, .value = static_cast<int>(state->cpu.x[2]),
+                                  .addr = reinterpret_cast<void*>(state->cpu.x[0]), .length = state->cpu.x[1]});
   }
   long result = RunGuestSyscallImpl(guest_nr,
                                     state->cpu.x[0],
@@ -361,9 +361,7 @@ void RunGuestSyscall(ThreadState* state) {
                                     state->cpu.x[3],
                                     state->cpu.x[4],
                                     state->cpu.x[5]);
-  if (advice_lock && result == 0) {
-    transition.Commit(reinterpret_cast<void*>(state->cpu.x[0]), state->cpu.x[1]);
-  }
+  if (event) event->Finish(result == 0);
   if (result == -1) {
     state->cpu.x[0] = -errno;
   } else {

@@ -410,8 +410,6 @@ class HeavyOptimizerFrontend {
   void FpFixedPointConversion(const Decoder::FpFixedPointArgs& args);
 
   void FpDataProc3(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra, uint8_t ftype, bool o1, bool o0);
-  void FpDataProc3Lowering(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra,
-                           uint8_t ftype, bool o1, bool o0);
 
   void FpMovImmediate(uint8_t rd, uint8_t imm8, uint8_t ftype);
 

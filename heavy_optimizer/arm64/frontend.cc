@@ -16,7 +16,6 @@
  * limitations under the License.
  */
 
-#include "berberis/guest_state/strict_scalar_nan.h"
 #include "frontend.h"
 
 #include <algorithm>
@@ -4471,15 +4470,8 @@ void HeavyOptimizerFrontend::FpFixedPointConversion(const Decoder::FpFixedPointA
 //   FNMSUB (o1=1,o0=1) Rn*Rm - Ra     -> Vfmsub231  (Rn*Rm - acc)
 // FP16 (ftype=0b11, needs F16C widen/narrow ops not in the backend gen inputs)
 // and the reserved ftype=0b10 bail to the lite tier.
-void HeavyOptimizerFrontend::FpDataProc3(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra, uint8_t ftype, bool o1, bool o0) {
-  const bool strict = ftype <= 1 && StrictScalarNaN();
-  if (strict) FpNaNGuardSources({rn, rm, ra}, ftype == 1, 1);
-  FpDataProc3Lowering(rd, rn, rm, ra, ftype, o1, o0);
-  if (strict) FpNaNGuardResult(rd, ftype == 1);
-}
-
-void HeavyOptimizerFrontend::FpDataProc3Lowering(uint8_t rd, uint8_t rn, uint8_t rm,
-                                                uint8_t ra, uint8_t ftype, bool o1, bool o0) {
+void HeavyOptimizerFrontend::FpDataProc3(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t ra,
+                                        uint8_t ftype, bool o1, bool o0) {
   if (!success()) {
     return;
   }
@@ -16529,10 +16521,8 @@ void HeavyOptimizerFrontend::FpDataProc2(const Decoder::FpDataProc2Args& args) {
   if (args.opcode >= 0b0100 && args.opcode <= 0b0111) {  // FMAX, FMIN, FMAXNM, FMINNM
     FpNaNGuardSources({args.rn, args.rm}, args.ftype == 0b01, 1);
   }
-  const bool strict = args.opcode <= 3 && StrictScalarNaN();
-  if (strict) FpNaNGuardSources({args.rn, args.rm}, args.ftype == 1, 1);
   FpDataProc2Lowering(args);
-  if (strict || args.opcode == 1) FpNaNGuardResult(args.rd, args.ftype == 1);
+  if (args.opcode == 1) FpNaNGuardResult(args.rd, args.ftype == 1);
 }
 
 
